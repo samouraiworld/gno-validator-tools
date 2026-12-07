@@ -431,6 +431,7 @@ One-time setup: `GNO_REPO_PATH=/path/to/gno ./bootstrap.sh`, then
 `docker compose up -d`. See [`devnet/README.md`](devnet/README.md) for the
 full detail (reset, local dev accounts, scripted test scenarios via
 `make help`).
+Post-quantum validator key benchmarks (gnolang/gno#6574) built on this devnet live in [`pqbench/`](pqbench/).
 
 ### tmkms-lab
 

@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Make a pqbench devnet: copy this repository's devnet/ into <dir>, apply
+# devnet.patch (4 genesis validators registered as valopers, composite key
+# option, local signing, optional commit timeout) and add the pqbench files.
+# devnet/ itself is never modified.
+#
+#   pqbench/devnet/prepare.sh <dir>
+#
+# <dir> must not exist yet. Then, from <dir> (see pqbench/README.md):
+#   GNO_REPO_PATH=<workdir>/gno ./image/build.sh
+#   SCHEME=ed25519mldsa65 ./bootstrap.sh
+#   docker compose up -d
+set -euo pipefail
+
+die() { echo "prepare.sh: $*" >&2; exit 1; }
+
+[ $# -eq 1 ] || die "usage: prepare.sh <dir>"
+HERE=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(cd "$HERE/../.." && pwd)
+DEST=$1
+[ -e "$DEST" ] && die "$DEST already exists"
+command -v patch >/dev/null || die "patch not found in PATH"
+
+# Only the tracked files of devnet/: never the keys, genesis or chain data of a
+# devnet that already ran in this checkout.
+mkdir -p "$DEST"
+if git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  git -C "$ROOT" ls-files -z devnet | (cd "$ROOT" && tar --null -T - -cf -) | tar -C "$DEST" -xf - --strip-components=1
+else
+  die "$ROOT is not a git checkout; cannot tell tracked devnet files from generated ones"
+fi
+
+if ! patch -d "$DEST" -p1 --dry-run -s -f <"$HERE/devnet.patch" >/dev/null; then
+  die "devnet.patch does not apply on this devnet/; it was made against devnet/ of gno-validator-tools main 098b645"
+fi
+patch -d "$DEST" -p1 -s -f --no-backup-if-mismatch <"$HERE/devnet.patch"
+
+cp "$HERE/docker-compose.yml" "$DEST/docker-compose.yml"
+mkdir -p "$DEST/image"
+cp "$HERE/image/Dockerfile" "$HERE/image/build.sh" "$DEST/image/"
+cp "$HERE/measure.sh" "$HERE/rotate.sh" "$HERE/signbench.sh" "$HERE/sign-stats.py" "$DEST/"
+chmod +x "$DEST"/*.sh "$DEST/image/build.sh"
+
+echo "pqbench devnet ready in $DEST"
