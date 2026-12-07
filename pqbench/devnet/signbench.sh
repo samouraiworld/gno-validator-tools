@@ -7,10 +7,18 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 OUT=$(realpath -m "$1") H=${2:-20}
+: "${PQBENCH:?set PQBENCH to the pqbench binary built by setup.sh}"
 mkdir -p "$OUT"
 
+# Every validator must still hold its genesis key (rotate.sh swaps one).
+for n in validator validator2 validator3 validator4; do
+  addr=$(jq -r .address "$n/gnoland-data/secrets/priv_validator_key.json")
+  jq -e --arg a "$addr" 'any(.validators[]; .address == $a)' validator/genesis.json >/dev/null \
+    || { echo "$n key $addr is not in genesis (re-keyed?): restore rekey/*.old.priv_validator_key.json or bootstrap a new directory" >&2; exit 1; }
+done
+
 # Fresh chain from the same genesis and keys: clear node data and sign states.
-docker compose down -v --remove-orphans 2>/dev/null
+docker compose down -v --remove-orphans
 for n in validator validator2 validator3 validator4; do
   rm -rf "$n/gnoland-data/config" "$n/gnoland-data/db" "$n/gnoland-data/wal"
   printf '{"height":"0","round":"0","step":0}\n' > "$n/gnoland-data/secrets/priv_validator_state.json"
@@ -18,7 +26,11 @@ done
 
 T0=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 TIMEOUT_COMMIT=5s docker compose up -d
-until h=$(curl -sf localhost:36658/status | jq -r .result.sync_info.latest_block_height) && [ "$h" -ge 5 ]; do sleep 2; done
+deadline=$((SECONDS + 300))
+until h=$(curl -sf localhost:36658/status | jq -r .result.sync_info.latest_block_height) && [ "$h" -ge 5 ]; do
+  [ "$SECONDS" -lt "$deadline" ] || { echo "chain did not reach height 5 in 300 s" >&2; exit 1; }
+  sleep 2
+done
 
 ./measure.sh "$OUT" "$H"
 FROM=$(jq '.PerHeight[0].Height' "$OUT/result.json")

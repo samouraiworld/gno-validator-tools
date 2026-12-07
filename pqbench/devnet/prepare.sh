@@ -6,7 +6,8 @@
 #
 #   pqbench/devnet/prepare.sh <dir>
 #
-# <dir> must not exist yet. Then, from <dir> (see pqbench/README.md):
+# <dir> must not exist yet and must be outside this repository (it will hold
+# private keys). Then, from <dir> (see pqbench/README.md):
 #   GNO_REPO_PATH=<workdir>/gno ./image/build.sh
 #   SCHEME=ed25519mldsa65 ./bootstrap.sh
 #   docker compose up -d
@@ -16,14 +17,19 @@ die() { echo "prepare.sh: $*" >&2; exit 1; }
 
 [ $# -eq 1 ] || die "usage: prepare.sh <dir>"
 HERE=$(cd "$(dirname "$0")" && pwd)
-ROOT=$(cd "$HERE/../.." && pwd)
+ROOT=$(cd "$HERE/../.." && pwd -P)
 DEST=$1
 [ -e "$DEST" ] && die "$DEST already exists"
 command -v patch >/dev/null || die "patch not found in PATH"
 
+mkdir -p "$DEST"
+DEST=$(cd "$DEST" && pwd -P)
+case "$DEST/" in
+  "$ROOT/"*) rmdir "$DEST"; die "$DEST is inside $ROOT; pick a directory outside the repository" ;;
+esac
+
 # Only the tracked files of devnet/: never the keys, genesis or chain data of a
 # devnet that already ran in this checkout.
-mkdir -p "$DEST"
 if git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   git -C "$ROOT" ls-files -z devnet | (cd "$ROOT" && tar --null -T - -cf -) | tar -C "$DEST" -xf - --strip-components=1
 else
@@ -34,6 +40,11 @@ if ! patch -d "$DEST" -p1 --dry-run -s -f <"$HERE/devnet.patch" >/dev/null; then
   die "devnet.patch does not apply on this devnet/; it was made against devnet/ of gno-validator-tools main 098b645"
 fi
 patch -d "$DEST" -p1 -s -f --no-backup-if-mismatch <"$HERE/devnet.patch"
+
+# Drop what does not apply to this stack: the Makefile and these scripts act on
+# the regular devnet's Compose project, snapshotter or tmkms.
+(cd "$DEST" && rm -rf Makefile README.md SNAPSHOT-RESTORE.md autoheal.sh check-stuck.sh \
+  config.devnet.yaml.example reinit-chain.sh restore.sh snapshot.sh systemd tmkms)
 
 cp "$HERE/docker-compose.yml" "$DEST/docker-compose.yml"
 mkdir -p "$DEST/image"

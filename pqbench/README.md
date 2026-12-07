@@ -76,7 +76,9 @@ gnolang/gno#6574 used for the published numbers. That PR is a draft: each
 rebase can move the patched lines or change the crypto API the harness uses.
 `setup.sh` then stops with an error naming the patch or the binary that
 failed. Override with a full commit id: `GNO_COMMIT=<40-char sha> setup.sh ...`.
-`GNO_REMOTE` changes the repository it fetches from.
+`GNO_REMOTE` changes the repository it fetches from. GitHub serves a commit
+of a force-pushed PR only while it keeps the object: if the fetch of the
+default commit fails, point `GNO_REMOTE` at a copy that still holds it.
 
 ## Harness
 
@@ -113,8 +115,10 @@ see their headers.
 ## Devnet
 
 `devnet/prepare.sh` copies the tracked files of this repository's
-[`devnet/`](../devnet/) into a new directory, applies `devnet/devnet.patch`, and
-adds the pqbench files. It never modifies `devnet/`. The changes:
+[`devnet/`](../devnet/) into a new directory outside the repository (it will
+hold private keys), applies `devnet/devnet.patch`, drops what does not apply to
+this stack (`Makefile`, snapshot, restore, auto-heal and tmkms files), and adds
+the pqbench files. It never modifies `devnet/`. The changes:
 
 - 4 genesis validators (validator4 joins genesis), each registered as a
   valoper with its own operator account, so it can rotate its key with
@@ -132,7 +136,7 @@ adds the pqbench files. It never modifies `devnet/`. The changes:
 Bring it up (after `setup.sh`, with `env.sh` sourced):
 
 ```sh
-pqbench/devnet/prepare.sh /path/to/pqdevnet
+/path/to/gno-validator-tools/pqbench/devnet/prepare.sh /path/to/pqdevnet
 cd /path/to/pqdevnet
 systemd-run --user --scope -p MemoryMax=4G -p MemorySwapMax=0 -- ./image/build.sh
 SCHEME=ed25519mldsa65 ./bootstrap.sh     # SCHEME=ed25519 (default) for the baseline
@@ -144,8 +148,10 @@ curl -s localhost:36658/status | jq .result.sync_info.latest_block_height
 docker compose down -v
 ```
 
-Use the scripts above, not `make`: the devnet `Makefile` sets another Compose
-project name.
+A prepared directory holds one key scheme: `bootstrap.sh` keeps the keys it
+made before and stops if they do not match `SCHEME`. Prepare one directory per
+scheme. `signbench.sh` stops if a validator no longer holds its genesis key
+(after `rotate.sh`).
 
 **Live re-key.** Bootstrap with ed25519 keys, start the chain, then:
 
@@ -157,7 +163,9 @@ project name.
 with `pqbench valkey` when none is there, sends `valopers.UpdateSigningKey`
 from the validator's operator account, waits until the new key is in the
 validator set, stops the node, swaps the key, resets the sign state, restarts
-it and waits for the first commit signed by the new key. valopers allows one
+it and waits for the first commit signed by the new key. Each wait stops
+after `TIMEOUT` seconds (default 300). If the chain was started with
+`TIMEOUT_COMMIT`, set it for `rotate.sh` too. valopers allows one
 rotation per rotation period (sys param `rotation_period_blocks`, 600 blocks
 by default, about 50 minutes at 5 s blocks), counted from the genesis
 registration: on a fresh devnet, wait until the chain passes that height first.

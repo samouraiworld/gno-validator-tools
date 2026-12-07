@@ -6,7 +6,7 @@
 # app (same consensus and p2p, no GnoVM, much less memory).
 set -euo pipefail
 
-N=$1 SCHEME=$2 OUT=$3 HEIGHTS=${4:-20} PORT=${5:-21000}  # below the ephemeral port range (32768-60999)
+N=$1 SCHEME=$2 OUT=${3:?outdir required} HEIGHTS=${4:-20} PORT=${5:-21000}  # below the ephemeral port range (32768-60999)
 : "${GNOLAND:?}" "${PQBENCH:?}"
 
 NET="$OUT/net"

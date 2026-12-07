@@ -2,6 +2,7 @@
 # Run a list of measurements in sequence: batch.sh <outroot> <node> <heights> <n:scheme:run>...
 set -uo pipefail
 ROOT=$1 NODEKIND=$2 H=$3; shift 3
+mkdir -p "$ROOT"
 for spec in "$@"; do
   IFS=: read -r n scheme run <<<"$spec"
   out="$ROOT/$NODEKIND-$n-$scheme-r$run"

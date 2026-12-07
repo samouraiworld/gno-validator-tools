@@ -3,7 +3,7 @@
 // ML-DSA-65 key of gnolang/gno#6574.
 //
 //	pqbench gen     -n 10 -scheme ed25519mldsa65 -outbound 5 -dir /tmp/net -port 40000
-//	pqbench measure -dir /tmp/net -from 5 -heights 30 -out result.json
+//	pqbench measure -dir /tmp/net -n 10 -port 40000 -pids <pid0,...,pid9> -from 5 -heights 30 -out result.json
 //
 // gen writes, for each node i, <dir>/node<i>/{config/config.toml,secrets/*},
 // and one shared <dir>/genesis.json with all validators at power 10 and

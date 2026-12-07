@@ -12,6 +12,7 @@ set -euo pipefail
 : "${GNO_REPO_PATH:?set GNO_REPO_PATH to the gno tree prepared by setup.sh}"
 GNO=$GNO_REPO_PATH
 HERE=$(cd "$(dirname "$0")" && pwd)
+[ -f "$HERE/../bootstrap.sh" ] || { echo "run build.sh from a directory made by prepare.sh" >&2; exit 1; }
 CTX=$HERE/ctx
 rm -rf "$CTX" && mkdir -p "$CTX/bin"
 

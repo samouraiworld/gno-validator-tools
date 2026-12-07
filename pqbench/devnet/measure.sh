@@ -12,6 +12,7 @@ RPCS='' WALS='' PIDS=''
 i=0
 for svc in validator validator2 validator3 validator4; do
   pid=$(docker top "pqbench-devnet-$svc-1" -eo pid,comm | awk '$2=="gnoland"{print $1}' | head -1)
+  [ -n "$pid" ] || { echo "no gnoland process in pqbench-devnet-$svc-1" >&2; exit 1; }
   port=$((36658 + i))
   RPCS+="http://127.0.0.1:$port," WALS+="$PWD/$svc/gnoland-data/wal," PIDS+="$pid,"
   i=$((i + 1))

@@ -71,12 +71,12 @@ mkdir -p "$BIN"
 (cd "$GNO/contribs/gnokms" && go build -p "$GO_BUILD_P" -o "$BIN/gnokms" .) \
   || die "gnokms does not build on $GNO_COMMIT"
 
-cat >"$WORK/env.sh" <<EOF
-export GNOLAND=$BIN/gnoland
-export PQBENCH=$BIN/pqbench
-export GNOKMS=$BIN/gnokms
-export GNO_REPO_PATH=$GNO
-EOF
+{
+  printf 'export GNOLAND=%q\n' "$BIN/gnoland"
+  printf 'export PQBENCH=%q\n' "$BIN/pqbench"
+  printf 'export GNOKMS=%q\n' "$BIN/gnokms"
+  printf 'export GNO_REPO_PATH=%q\n' "$GNO"
+} >"$WORK/env.sh"
 
 echo "==> done: gno $(git -C "$GNO" rev-parse --short HEAD) + patches"
 echo "    source $WORK/env.sh, then run the harness from $GNO (see pqbench/README.md)"
