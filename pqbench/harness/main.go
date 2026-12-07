@@ -520,17 +520,19 @@ func measure(refs []nodeRef, from, heights int64, out string) error {
 		}
 		wire := func(c *chanTotals) int64 { return c.SentWire }
 		row := NodeRow{
-			Node:           i,
-			Heights:        e.Height - s.Height,
-			CPUPerHeight:   (e.CPU - s.CPU) / dh,
-			RSSKB:          e.RSSKB,
-			VoteSentPerH:   d(0x22, wire) / dh,
-			VoteMsgsPerH:   d(0x22, func(c *chanTotals) int64 { return c.SentMsgs }) / dh,
-			DataSentPerH:   d(0x21, wire) / dh,
-			StateSentPerH:  d(0x20, wire) / dh,
-			WALBytesPerH:   float64(e.WALB-s.WALB) / dh,
-			VoteRecvMsgMax: e.Chans[0x22].RecvMax,
-			Peers:          e.Peers,
+			Node:          i,
+			Heights:       e.Height - s.Height,
+			CPUPerHeight:  (e.CPU - s.CPU) / dh,
+			RSSKB:         e.RSSKB,
+			VoteSentPerH:  d(0x22, wire) / dh,
+			VoteMsgsPerH:  d(0x22, func(c *chanTotals) int64 { return c.SentMsgs }) / dh,
+			DataSentPerH:  d(0x21, wire) / dh,
+			StateSentPerH: d(0x20, wire) / dh,
+			WALBytesPerH:  float64(e.WALB-s.WALB) / dh,
+			Peers:         e.Peers,
+		}
+		if c := e.Chans[0x22]; c != nil { // nil when the node has no peer
+			row.VoteRecvMsgMax = c.RecvMax
 		}
 		if m := d(0x22, func(c *chanTotals) int64 { return c.SentMsgs }); m > 0 {
 			row.VoteMsgAvg = d(0x22, func(c *chanTotals) int64 { return c.SentMsgBytes }) / m

@@ -153,7 +153,11 @@ made before and stops if they do not match `SCHEME`. Prepare one directory per
 scheme. `signbench.sh` stops if a validator no longer holds its genesis key
 (after `rotate.sh`).
 
-**Live re-key.** Bootstrap with ed25519 keys, start the chain, then:
+**Live re-key (lab only).** A rehearsal of the protocol path on 4 local
+validators with key files on disk. It is not a production re-key procedure: it
+does not cover a remote signer, and it resets the sign state of the new key.
+Bootstrap with ed25519 keys, start the chain, wait past the rotation period
+(below), then:
 
 ```sh
 ./rotate.sh 2 /tmp/pq/rekey-v2   # validator2: ed25519 -> composite, then measure 20 heights
@@ -169,6 +173,9 @@ after `TIMEOUT` seconds (default 300). If the chain was started with
 rotation per rotation period (sys param `rotation_period_blocks`, 600 blocks
 by default, about 50 minutes at 5 s blocks), counted from the genesis
 registration: on a fresh devnet, wait until the chain passes that height first.
+`rotate.sh` stops with the eligible height if it is too early (`ROTATION_PERIOD`
+overrides 600). Resuming (`RESUME_AT_SWAP`, `RESUME_AT_START`) is refused once
+the node already holds the new key, except to restart it.
 
 All keys, accounts and the genesis are generated at run time and live only in
 the prepared directory. The gnokey passphrase of the throwaway dev keybase is
@@ -191,6 +198,9 @@ over every vote.
 
 - One machine, loopback network: no WAN latency, loss or bandwidth limit. The
   gossip numbers are bytes, not delays under real links.
+- The p2p counters belong to a connection and restart from zero when a peer
+  reconnects. A run whose `log-errors.txt` shows `Stopping peer for error`
+  during the measured heights has unreliable byte counts: run it again.
 - No transactions: blocks are empty apart from the commit, so block size is
   the commit plus a fixed header.
 - Short runs (tens of heights) with a fixed `timeout_commit`; CPU and RSS are

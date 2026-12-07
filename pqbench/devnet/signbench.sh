@@ -5,8 +5,8 @@
 #   PQBENCH=<workdir>/bin/pqbench ./signbench.sh <outdir> [heights]
 # Needs one prior bootstrap.sh. Every run deletes the chain data (not the keys).
 set -euo pipefail
-cd "$(dirname "$0")"
 OUT=$(realpath -m "$1") H=${2:-20}
+cd "$(dirname "$0")"
 : "${PQBENCH:?set PQBENCH to the pqbench binary built by setup.sh}"
 mkdir -p "$OUT"
 

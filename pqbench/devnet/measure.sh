@@ -4,8 +4,8 @@
 #   PQBENCH=<workdir>/bin/pqbench ./measure.sh <outdir> [heights]
 # Writes <outdir>/result.json and <outdir>/summary.txt.
 set -euo pipefail
+OUT=$(realpath -m "$1") H=${2:-20}
 cd "$(dirname "$0")"
-OUT=$1 H=${2:-20}
 : "${PQBENCH:?set PQBENCH to the pqbench binary built by setup.sh}"
 mkdir -p "$OUT"
 RPCS='' WALS='' PIDS=''

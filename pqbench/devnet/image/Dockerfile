@@ -1,6 +1,6 @@
 # Same runtime layout as the gnoland, gnokey and gnocontribs targets of gno's
 # Dockerfile, from binaries built on the host by build.sh.
-FROM alpine:3 AS base
+FROM alpine:3.20 AS base
 WORKDIR /gnoroot
 ENV GNOROOT="/gnoroot"
 RUN apk add --no-cache ca-certificates

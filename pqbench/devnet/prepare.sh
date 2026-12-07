@@ -28,18 +28,17 @@ case "$DEST/" in
   "$ROOT/"*) rmdir "$DEST"; die "$DEST is inside $ROOT; pick a directory outside the repository" ;;
 esac
 
-# Only the tracked files of devnet/: never the keys, genesis or chain data of a
-# devnet that already ran in this checkout.
-if git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-  git -C "$ROOT" ls-files -z devnet | (cd "$ROOT" && tar --null -T - -cf -) | tar -C "$DEST" -xf - --strip-components=1
-else
-  die "$ROOT is not a git checkout; cannot tell tracked devnet files from generated ones"
-fi
+# devnet/ as committed in HEAD: never local edits, nor the keys, genesis or
+# chain data of a devnet that already ran in this checkout.
+git -C "$ROOT" rev-parse --verify -q HEAD >/dev/null \
+  || die "$ROOT is not a git checkout; cannot tell committed devnet files from generated ones"
+git -C "$ROOT" archive HEAD devnet | tar -C "$DEST" -xf - --strip-components=1
 
-if ! patch -d "$DEST" -p1 --dry-run -s -f <"$HERE/devnet.patch" >/dev/null; then
+# No fuzz: if devnet/ changed under the patched lines, stop instead of guessing.
+if ! patch -d "$DEST" -p1 -F 0 --dry-run -s -f <"$HERE/devnet.patch" >/dev/null; then
   die "devnet.patch does not apply on this devnet/; it was made against devnet/ of gno-validator-tools main 098b645"
 fi
-patch -d "$DEST" -p1 -s -f --no-backup-if-mismatch <"$HERE/devnet.patch"
+patch -d "$DEST" -p1 -F 0 -s -f --no-backup-if-mismatch <"$HERE/devnet.patch"
 
 # Drop what does not apply to this stack: the Makefile and these scripts act on
 # the regular devnet's Compose project, snapshotter or tmkms.

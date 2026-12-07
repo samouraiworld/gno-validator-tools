@@ -19,6 +19,9 @@ k=${KEY:-v$i}
 svc=${svcs[$i]} op=op$i rpc=http://127.0.0.1:$((36657 + i))
 DEV_PASSPHRASE=${DEV_PASSPHRASE:-devpassword123}  # throwaway keybase made by bootstrap.sh
 TIMEOUT=${TIMEOUT:-300}  # seconds allowed for each wait below
+# valopers allows one rotation per rotation_period_blocks (sys param, 600 by
+# default), counted from the genesis registration.
+ROTATION_PERIOD=${ROTATION_PERIOD:-600}
 
 mkdir -p rekey
 if [ ! -f "rekey/$k.priv_validator_key.json" ]; then
@@ -55,6 +58,9 @@ log "validator $i ($svc): op=$opaddr old=$oldaddr new=$newaddr"
 [ "$oldaddr" != "$newaddr" ] || [ -n "${RESUME_AT_START:-}" ] || die "$svc already runs $k"
 
 if [ -z "${RESUME_AT_SWAP:-}" ] && [ -z "${RESUME_AT_START:-}" ]; then
+  h=$(height)
+  [ "$h" -gt "$ROTATION_PERIOD" ] \
+    || die "height $h: valopers accepts the first rotation after height $ROTATION_PERIOD (about $(((ROTATION_PERIOD - h) * 5 / 60)) min at 5 s blocks)"
   # 1. Operator tx (no vote): valopers writes remove(old)+add(new) at the same
   #    power to valset:proposed; the EndBlocker applies it.
   printf '%s\n' "$DEV_PASSPHRASE" | docker run --rm -i --network pqbench-devnet_default \
