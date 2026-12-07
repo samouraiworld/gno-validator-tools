@@ -1,0 +1,64 @@
+diff --git a/tm2/pkg/p2p/conn/connection.go b/tm2/pkg/p2p/conn/connection.go
+index dda409f99..328042ef7 100644
+--- a/tm2/pkg/p2p/conn/connection.go
++++ b/tm2/pkg/p2p/conn/connection.go
+@@ -860,6 +860,13 @@ type ChannelStatus struct {
+ 	SendQueueSize     int
+ 	Priority          int
+ 	RecentlySent      int64
++	// W42 measurement counters (cumulative since connection start).
++	SentWireBytes int64
++	SentMsgs      int64
++	SentMsgBytes  int64
++	RecvMsgs      int64
++	RecvMsgBytes  int64
++	RecvMsgMax    int64
+ }
+ 
+ func (c *MConnection) Status() ConnectionStatus {
+@@ -876,6 +883,12 @@ func (c *MConnection) Status() ConnectionStatus {
+ 			SendQueueSize:     int(atomic.LoadInt32(&channel.sendQueueSize)),
+ 			Priority:          channel.desc.Priority,
+ 			RecentlySent:      atomic.LoadInt64(&channel.recentlySent),
++			SentWireBytes:     atomic.LoadInt64(&channel.wSentWire),
++			SentMsgs:          atomic.LoadInt64(&channel.wSentMsgs),
++			SentMsgBytes:      atomic.LoadInt64(&channel.wSentMsgBytes),
++			RecvMsgs:          atomic.LoadInt64(&channel.wRecvMsgs),
++			RecvMsgBytes:      atomic.LoadInt64(&channel.wRecvMsgBytes),
++			RecvMsgMax:        atomic.LoadInt64(&channel.wRecvMsgMax),
+ 		}
+ 	}
+ 	return status
+@@ -919,6 +932,9 @@ type Channel struct {
+ 	sendingMessageBytes int
+ 	recentlySent        int64 // exponential moving average
+ 
++	// W42 measurement counters.
++	wSentWire, wSentMsgs, wSentMsgBytes, wRecvMsgs, wRecvMsgBytes, wRecvMsgMax int64
++
+ 	// recvAssemblyMtx guards the assembly deadline for the message currently
+ 	// being built in recving. Unlike the rest of the recv state this cannot be
+ 	// recvRoutine-only: the timer callback runs on its own goroutine and re-arms
+@@ -1124,7 +1140,10 @@ func (ch *Channel) writePacketMsgTo(w io.Writer) (n int64, completedMessageBytes
+ 	if packet.EOF == byte(0x01) {
+ 		completedMessageBytes = ch.sendingMessageBytes
+ 		ch.sendingMessageBytes = 0
++		atomic.AddInt64(&ch.wSentMsgs, 1)
++		atomic.AddInt64(&ch.wSentMsgBytes, int64(completedMessageBytes))
+ 	}
++	atomic.AddInt64(&ch.wSentWire, n)
+ 	atomic.AddInt64(&ch.recentlySent, n)
+ 	return
+ }
+@@ -1154,6 +1173,11 @@ func (ch *Channel) recvPacketMsg(packet PacketMsg) ([]byte, error) {
+ 
+ 	if packet.EOF == byte(0x01) {
+ 		msgBytes := ch.recving
++		atomic.AddInt64(&ch.wRecvMsgs, 1)
++		atomic.AddInt64(&ch.wRecvMsgBytes, int64(len(msgBytes)))
++		if l := int64(len(msgBytes)); l > atomic.LoadInt64(&ch.wRecvMsgMax) {
++			atomic.StoreInt64(&ch.wRecvMsgMax, l)
++		}
+ 
+ 		// The message is complete: stop its assembly deadline and release the
+ 		// buffered bytes from the total budget.

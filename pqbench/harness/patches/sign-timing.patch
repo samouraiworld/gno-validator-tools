@@ -1,0 +1,26 @@
+diff --git a/tm2/pkg/bft/consensus/state.go b/tm2/pkg/bft/consensus/state.go
+index f710b7fd8..1ecef821d 100644
+--- a/tm2/pkg/bft/consensus/state.go
++++ b/tm2/pkg/bft/consensus/state.go
+@@ -988,7 +988,10 @@ func (cs *ConsensusState) defaultDecideProposal(height int64, round int) {
+ 	// Make proposal
+ 	propBlockId := types.BlockID{Hash: block.Hash(), PartsHeader: blockParts.Header()}
+ 	proposal := types.NewProposal(height, round, cs.ValidRound, propBlockId)
+-	if err := cs.privValidator.SignProposal(cs.state.ChainID, proposal); err == nil {
++	w42Start := time.Now() // W42 local timing patch, never pushed
++	w42Err := cs.privValidator.SignProposal(cs.state.ChainID, proposal)
++	cs.Logger.Info("W42 sign", "kind", "proposal", "height", height, "round", round, "us", time.Since(w42Start).Microseconds(), "err", w42Err != nil)
++	if err := w42Err; err == nil {
+ 		// send proposal and block parts on internal msg queue
+ 		cs.sendInternalMessage(msgInfo{&ProposalMessage{proposal}, ""})
+ 		for i := range blockParts.Total() {
+@@ -1955,7 +1958,9 @@ func (cs *ConsensusState) signVote(type_ types.SignedMsgType, hash []byte, heade
+ 		Type:             type_,
+ 		BlockID:          types.BlockID{Hash: hash, PartsHeader: header},
+ 	}
++	w42Start := time.Now() // W42 local timing patch, never pushed
+ 	err := cs.privValidator.SignVote(cs.state.ChainID, vote)
++	cs.Logger.Info("W42 sign", "kind", "vote", "type", type_, "height", cs.Height, "round", cs.Round, "us", time.Since(w42Start).Microseconds(), "err", err != nil)
+ 	return vote, err
+ }
+ 

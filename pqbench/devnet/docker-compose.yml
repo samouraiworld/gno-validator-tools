@@ -1,0 +1,77 @@
+# pqbench devnet: a copy of ../../devnet prepared by prepare.sh, for the
+# gnolang/gno#6574 measurements. Changes from devnet/docker-compose.yml: own
+# project name and RPC ports (runs next to the regular devnet), 4 genesis
+# validators, every validator signs locally (tmkms cannot sign with an
+# ML-DSA-65 key), no snapshotter, tx-indexer or gnoweb.
+name: pqbench-devnet
+
+x-validator: &validator
+  image: "${GNO_IMAGE:-gno-validator:pqbench}"
+  restart: on-failure
+  user: "${DOCKER_USER:-1000:1000}"
+  entrypoint: /entrypoint.sh
+  # A validator uses about 800 MB here (genesis with all examples); the cap
+  # keeps a runaway node off the host.
+  mem_limit: "${NODE_MEM_LIMIT:-2g}"
+  memswap_limit: "${NODE_MEM_LIMIT:-2g}"
+
+services:
+  validator:
+    <<: *validator
+    ports: ["127.0.0.1:36658:26657"]
+    volumes:
+      - ./entrypoint.sh:/entrypoint.sh:ro
+      - ./validator/config.toml:/gnoroot/config.toml:ro
+      - ./validator/genesis.json:/gnoroot/gnoland-data/genesis.json:ro
+      - ./validator/gnoland-data:/gnoroot/gnoland-data
+    environment:
+      MONIKER: "samourai-crew-1"
+      SEEDS: "${SEEDS_VALIDATOR}"
+      PERSISTENT_PEERS: "${SEEDS_VALIDATOR}"
+      PEX: "true"
+      TIMEOUT_COMMIT: "${TIMEOUT_COMMIT:-}"
+
+  validator2:
+    <<: *validator
+    ports: ["127.0.0.1:36659:26657"]
+    volumes:
+      - ./entrypoint.sh:/entrypoint.sh:ro
+      - ./validator2/config.toml:/gnoroot/config.toml:ro
+      - ./validator2/genesis.json:/gnoroot/gnoland-data/genesis.json:ro
+      - ./validator2/gnoland-data:/gnoroot/gnoland-data
+    environment:
+      MONIKER: "samourai-crew-2"
+      SEEDS: "${SEEDS_VALIDATOR2}"
+      PERSISTENT_PEERS: "${SEEDS_VALIDATOR2}"
+      PEX: "true"
+      TIMEOUT_COMMIT: "${TIMEOUT_COMMIT:-}"
+
+  validator3:
+    <<: *validator
+    ports: ["127.0.0.1:36660:26657"]
+    volumes:
+      - ./entrypoint.sh:/entrypoint.sh:ro
+      - ./validator3/config.toml:/gnoroot/config.toml:ro
+      - ./validator3/genesis.json:/gnoroot/gnoland-data/genesis.json:ro
+      - ./validator3/gnoland-data:/gnoroot/gnoland-data
+    environment:
+      MONIKER: "samourai-crew-3"
+      SEEDS: "${SEEDS_VALIDATOR3}"
+      PERSISTENT_PEERS: "${SEEDS_VALIDATOR3}"
+      PEX: "true"
+      TIMEOUT_COMMIT: "${TIMEOUT_COMMIT:-}"
+
+  validator4:
+    <<: *validator
+    ports: ["127.0.0.1:36661:26657"]
+    volumes:
+      - ./entrypoint.sh:/entrypoint.sh:ro
+      - ./validator4/config.toml:/gnoroot/config.toml:ro
+      - ./validator4/genesis.json:/gnoroot/gnoland-data/genesis.json:ro
+      - ./validator4/gnoland-data:/gnoroot/gnoland-data
+    environment:
+      MONIKER: "samourai-crew-4"
+      SEEDS: "${SEEDS_VALIDATOR4}"
+      PERSISTENT_PEERS: "${SEEDS_VALIDATOR4}"
+      PEX: "true"
+      TIMEOUT_COMMIT: "${TIMEOUT_COMMIT:-}"
