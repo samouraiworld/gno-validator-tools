@@ -54,8 +54,10 @@ services:
       - ./tmkms/run:/run/gnoland
 
   # gnokms signer for `validator` (gnokey keybase backend). gnokms listens,
-  # the node dials it: Unix socket by default, or TCP with mutual auth
-  # (GNOKMS_LISTENER=tcp://0.0.0.0:26700, auth keys in gnokms/validator/).
+  # the node dials it over a Unix socket. TCP with mutual auth works too but
+  # is not wired by the Makefile: it needs GNOKMS_LISTENER=tcp://…, a
+  # 'gnokms auth authorized add <node_id.pub_key>' and GNOKMS_SERVER_ADDR plus
+  # GNOKMS_AUTHORIZED_KEYS on the validator (see TMKMS.md §11).
   # The keybase and its password file are made by 'make gnokms-import' from
   # the validator's own key (same address). Opt-in (profile "gnokms").
   # gnokms keeps no double-sign state: the node does, in

@@ -64,14 +64,21 @@ fi
 # gnokms mode (opt-in via GNOKMS_SERVER_ADDR): the node DIALS the gnokms
 # sidecar (the reverse of tmkms, which dials the node). With gnokms the node
 # keeps the double-sign state itself (priv_validator_state.json).
+# Anything but unix:// is TCP for gnoland and needs the gnokms identity pin
+# ('gnokms auth identity -raw'): an empty list accepts any server.
 if [ -n "${GNOKMS_SERVER_ADDR}" ]; then
+  case "${GNOKMS_SERVER_ADDR}" in
+    unix://*) ;;
+    *)
+      if [ -z "${GNOKMS_AUTHORIZED_KEYS}" ]; then
+        echo "[entrypoint] GNOKMS_SERVER_ADDR is not unix://: set GNOKMS_AUTHORIZED_KEYS" >&2
+        exit 1
+      fi
+      gnoland config set consensus.priv_validator.remote_signer.tcp_authorized_keys "${GNOKMS_AUTHORIZED_KEYS}" || exit 1
+      ;;
+  esac
   echo "[entrypoint] gnokms mode enabled → server_address=${GNOKMS_SERVER_ADDR}"
-  gnoland config set consensus.priv_validator.remote_signer.server_address "${GNOKMS_SERVER_ADDR}"
-  # TCP only: pin the gnokms identity ('gnokms auth identity'). Empty means any
-  # server key is accepted, which is only acceptable on a Unix socket.
-  if [ -n "${GNOKMS_AUTHORIZED_KEYS}" ]; then
-    gnoland config set consensus.priv_validator.remote_signer.tcp_authorized_keys "${GNOKMS_AUTHORIZED_KEYS}"
-  fi
+  gnoland config set consensus.priv_validator.remote_signer.server_address "${GNOKMS_SERVER_ADDR}" || exit 1
 fi
 
 exec gnoland start --skip-genesis-sig-verification --genesis="./gnoland-data/genesis.json" --log-level=${LOG_LEVEL} --log-format=json

@@ -30,7 +30,8 @@ The password is asked twice on the terminal, or read from the first line of
 stdin with `-password-stdin`. It refuses to overwrite a key with the same name.
 
 Then run `gnokms gnokey validator -home /path/to/keybase ...`. The full switch,
-with the sign-state carry that keeps double-signing impossible, is in
+with the sign-state carry and the limits of gnokms (it keeps no double-sign
+state of its own), is in
 [`TMKMS.md` §11](../../TMKMS.md#11-switching-to-gnokms-same-key).
 
 Tests: `go test ./...`.

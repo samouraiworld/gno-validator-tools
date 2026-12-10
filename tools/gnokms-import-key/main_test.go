@@ -79,6 +79,9 @@ func TestImportThenSign(t *testing.T) {
 	if !pub.VerifyBytes([]byte("msg"), sig) {
 		t.Fatal("signature does not verify")
 	}
+	if fi, err := os.Stat(home); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Fatalf("keybase dir mode: %v %v, want 0700", fi.Mode().Perm(), err)
+	}
 	// A second import under the same name must not overwrite the key.
 	if err := run(args, strings.NewReader("secret\n"), &out, &out); err == nil {
 		t.Fatal("second import succeeded, want a refusal")
@@ -103,6 +106,18 @@ func TestRefusals(t *testing.T) {
 		var out bytes.Buffer
 		if err := run(args, strings.NewReader("\n"), &out, &out); err == nil {
 			t.Errorf("%s: no error", name)
+		}
+	}
+	// Password lines gnokms could not use: no trailing newline, or a CRLF line.
+	for name, in := range map[string]string{"no newline": "secret", "crlf": "secret\r\n"} {
+		home := filepath.Join(t.TempDir(), "kb")
+		var out bytes.Buffer
+		args := []string{"-tmkms-key", tmkmsPath, "-home", home, "-password-stdin"}
+		if err := run(args, strings.NewReader(in), &out, &out); err == nil {
+			t.Errorf("%s password: no error", name)
+		}
+		if _, err := os.Stat(home); err == nil {
+			t.Errorf("%s password: keybase created before the password was checked", name)
 		}
 	}
 }

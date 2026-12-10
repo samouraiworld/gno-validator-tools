@@ -25,6 +25,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"syscall"
 
 	"github.com/gnolang/gno/tm2/pkg/bft/privval/signer/local"
 	"github.com/gnolang/gno/tm2/pkg/commands"
@@ -89,6 +90,12 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 
 	password, err := readPassword(cfg.passwordStdin, stdin)
 	if err != nil {
+		return err
+	}
+	// The keybase holds the encrypted consensus key: keep it private to this
+	// user (goleveldb would create it 0755/0644).
+	syscall.Umask(0o077)
+	if err := os.MkdirAll(cfg.home, 0o700); err != nil {
 		return err
 	}
 	kb, err := keys.NewKeyBaseFromDir(cfg.home)
@@ -168,6 +175,9 @@ func readPassword(fromStdin bool, stdin io.Reader) (string, error) {
 	return pass, nil
 }
 
+// readLine reads one line the way gnokms reads its password: it must end with
+// '\n', and every other byte is kept. A '\r' is refused, since gnokms would keep
+// it and then fail to decrypt the keybase.
 func readLine(r io.Reader) (string, error) {
 	var b strings.Builder
 	buf := make([]byte, 1)
@@ -177,14 +187,17 @@ func readLine(r io.Reader) (string, error) {
 			if buf[0] == '\n' {
 				break
 			}
+			if buf[0] == '\r' {
+				return "", errors.New("password line contains '\\r' (CRLF file?): gnokms would not decrypt it")
+			}
 			b.WriteByte(buf[0])
 		}
 		if err == io.EOF {
-			break
+			return "", errors.New("password line has no trailing newline: gnokms needs one")
 		}
 		if err != nil {
 			return "", err
 		}
 	}
-	return strings.TrimRight(b.String(), "\r"), nil
+	return b.String(), nil
 }

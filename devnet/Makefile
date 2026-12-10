@@ -142,6 +142,12 @@ check-signer-mode:
 up: ensure-bootstrap check-signer-mode
 	@# Bind-mounted signer dirs: create them as the user, or Docker creates them as root.
 	@mkdir -p tmkms/run gnokms/run
+ifeq ($(GNOKMS),1)
+	@test -d $(GNOKMS_DIR)/keybase/data -a -s $(GNOKMS_DIR)/password -a -s $(GNOKMS_DIR)/auth_keys.json \
+		|| { echo "❌ GNOKMS=1: no keybase, password or auth_keys.json in $(GNOKMS_DIR): run 'make gnokms-import'"; exit 1; }
+	@# A socket left by an unclean exit makes gnokms fail with "address already in use".
+	@rm -f gnokms/run/gnokms.sock
+endif
 	docker compose up -d
 	@echo "$(SIGNER_MODE)" > .signer-mode
 
@@ -172,10 +178,14 @@ gnokms-import:
 	@mkdir -p $(GNOKMS_DIR) gnokms/run && chmod 700 $(GNOKMS_DIR)
 	@umask 077; head -c 24 /dev/urandom | base64 -w0 > $(GNOKMS_DIR)/password; echo >> $(GNOKMS_DIR)/password
 	@addr=$$(jq -r .address validator/gnoland-data/secrets/priv_validator_key.json); \
+	case "$$addr" in g1*) ;; *) echo "❌ cannot read the validator address"; exit 1;; esac; \
 	if [ -s tmkms/validator/secrets/consensus.key ]; then src="-tmkms-key $(CURDIR)/tmkms/validator/secrets/consensus.key"; \
 	else src="-priv-validator-key $(CURDIR)/validator/gnoland-data/secrets/priv_validator_key.json"; fi; \
-	cd ../tools/gnokms-import-key && go run . $$src -expect-address $$addr \
-		-home $(CURDIR)/$(GNOKMS_DIR)/keybase -password-stdin < $(CURDIR)/$(GNOKMS_DIR)/password
+	rm -rf $(CURDIR)/$(GNOKMS_DIR)/keybase.tmp; \
+	( cd ../tools/gnokms-import-key && go run . $$src -expect-address $$addr \
+		-home $(CURDIR)/$(GNOKMS_DIR)/keybase.tmp -password-stdin < $(CURDIR)/$(GNOKMS_DIR)/password ) \
+		|| { rm -rf $(CURDIR)/$(GNOKMS_DIR)/keybase.tmp; exit 1; }; \
+	mv $(CURDIR)/$(GNOKMS_DIR)/keybase.tmp $(CURDIR)/$(GNOKMS_DIR)/keybase
 	@test -f $(GNOKMS_DIR)/auth_keys.json || docker run --rm --user "$$(id -u):$$(id -g)" \
 		-v "$(CURDIR)/$(GNOKMS_DIR):/gnokms" --entrypoint gnokms "$${GNO_CONTRIBS_IMAGE:-$$(sed -n 's/^GNO_CONTRIBS_IMAGE=//p' .env)}" \
 		auth generate -auth-keys-file /gnokms/auth_keys.json
