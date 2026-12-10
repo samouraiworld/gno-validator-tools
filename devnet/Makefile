@@ -147,7 +147,8 @@ ifeq ($(GNOKMS),1)
 		|| { echo "❌ GNOKMS=1: no keybase, password or auth_keys.json in $(GNOKMS_DIR): run 'make gnokms-import'"; exit 1; }
 	@# A socket left by an unclean exit makes gnokms fail with "address already in use".
 	@# Never remove the socket of a gnokms that still runs.
-	@test -n "$$(docker compose --profile gnokms ps -q --status running gnokms)" || rm -f gnokms/run/gnokms.sock
+	@out="$$(docker compose --profile gnokms ps -q --status running gnokms)" || { echo "❌ cannot read the gnokms container state"; exit 1; }; \
+		[ -n "$$out" ] || rm -f gnokms/run/gnokms.sock
 endif
 	docker compose up -d
 	@echo "$(SIGNER_MODE)" > .signer-mode

@@ -71,14 +71,22 @@ hr() {
 hr "$node_state" >/dev/null || die "cannot read height/round from $node_state"
 hr "$kms_state" >/dev/null || die "cannot read height/round from $kms_state"
 
+# From here the chain is in neither mode: 'make up' and autoheal refuse to run
+# until this script writes the new mode at the end. Set before anything stops,
+# so nothing can start a signer behind our back. If the script stops half-way,
+# check both state files and the backups, then write the mode by hand.
+echo "switching-to-$target" >.signer-mode
+
+# none_running: true only when compose answers and lists no running container.
+none_running() {
+  local out
+  out="$(docker compose --profile tmkms --profile gnokms ps -q --status running tmkms gnokms validator)" || return 1
+  [ -z "$out" ]
+}
+
 echo "$(ts) stopping both signers and the validator"
 docker compose --profile tmkms --profile gnokms stop tmkms gnokms validator
-running="$(docker compose --profile tmkms --profile gnokms ps -q --status running tmkms gnokms validator)"
-[ -z "$running" ] || die "a signer or the validator still runs: not touching any state"
-# From here the chain is in neither mode: 'make up' and autoheal refuse to run
-# until this script writes the new mode at the end. If it stops half-way, check
-# both state files and the backups, then write the mode by hand.
-echo "switching-to-$target" >.signer-mode
+none_running || die "a signer or the validator still runs (or compose failed): not touching any state"
 cp -p "$node_state" "$backup/" 2>/dev/null || true
 cp -p "$kms_state" "$backup/" 2>/dev/null || true
 echo "    state backups in $backup/"
@@ -102,6 +110,7 @@ nhr="$(hr "$node_state")" || die "cannot read height/round from $node_state"
 khr="$(hr "$kms_state")" || die "cannot read height/round from $kms_state"
 read -r nh nr <<<"$nhr"
 read -r kh kr <<<"$khr"
+none_running || die "a signer or the validator started again: not touching any state"
 
 if [ "$target" = gnokms ]; then
   if ahead "$nh" "$nr" "$kh" "$kr"; then
