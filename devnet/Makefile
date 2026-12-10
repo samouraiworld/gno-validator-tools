@@ -16,8 +16,21 @@ ifeq ($(TMKMS),1)
 export TMKMS_LISTEN_ADDR := unix:///run/gnoland/privval.sock
 export COMPOSE_PROFILES := tmkms
 endif
+# gnokms is opt-in the same way (compose profile "gnokms", GNOKMS=1): the node
+# dials the gnokms sidecar, which signs with the validator's own key imported
+# by 'make gnokms-import'. TMKMS=1 and GNOKMS=1 are mutually exclusive. On a
+# running tmkms chain, move with 'make switch-to-gnokms' (and back with
+# 'make switch-to-tmkms'), never by restarting with the other flag.
+GNOKMS ?=
+ifeq ($(GNOKMS),1)
+ifeq ($(TMKMS),1)
+$(error TMKMS=1 and GNOKMS=1 are mutually exclusive: pick one signer)
+endif
+export GNOKMS_SERVER_ADDR := unix:///run/gnokms/gnokms.sock
+export COMPOSE_PROFILES := gnokms
+endif
 # Every profile, for commands that must reach every container (down, clean).
-ALL_PROFILES := --profile phase2 --profile snapshot --profile tmkms
+ALL_PROFILES := --profile phase2 --profile snapshot --profile tmkms --profile gnokms
 
 DEV_HOME := $(CURDIR)/.gnokey-dev
 DEV_PASS := devpassword123
@@ -38,6 +51,7 @@ PG_DB        := gnomonitoring
 DEV_CHAIN    := dev
 
 .PHONY: help up up-full up-validator4 up-snapshotter ensure-bootstrap check-signer-mode \
+        gnokms-import switch-to-gnokms switch-to-tmkms \
         down reinit regen-genesis full-reinit clean-db clean-all status logs \
         stop-val1 stop-val2 stop-val3 stop-val4 \
         start-val1 start-val2 start-val3 start-val4 \
@@ -50,6 +64,9 @@ help:
 	@echo "Chain lifecycle:"
 	@echo "  make up                - start validator/validator2/validator3 + tx-indexer + gnoweb (local signing)"
 	@echo "  make up TMKMS=1        - same, with validator signing through the tmkms sidecar (profile tmkms)"
+	@echo "  make gnokms-import     - import validator's key into a gnokms keybase (same address)"
+	@echo "  make switch-to-gnokms  - running tmkms chain: move validator signing to gnokms (state carried)"
+	@echo "  make switch-to-tmkms   - rollback: move validator signing back to tmkms (state carried)"
 	@echo "  make up-full           - up TMKMS=1 + validator4 + snapshotter: what the auto-heal scenarios need"
 	@echo "  make up-validator4     - start validator4 (phase2 profile, needed for scenario1)"
 	@echo "  make down              - stop and remove all containers"
@@ -112,16 +129,19 @@ ensure-bootstrap:
 # resets clear it (reinit-chain.sh, clean-all). gnomonitoring's dev stack,
 # which reuses this directory and signs locally, sets it to local when it
 # resets the chain.
-SIGNER_MODE := $(if $(filter 1,$(TMKMS)),tmkms,local)
+SIGNER_MODE := $(if $(filter 1,$(TMKMS)),tmkms,$(if $(filter 1,$(GNOKMS)),gnokms,local))
 check-signer-mode:
 	@have="$$(cat .signer-mode 2>/dev/null)"; \
 	if [ -n "$$have" ] && [ "$$have" != "$(SIGNER_MODE)" ]; then \
 		echo "❌ this chain runs with $$have signing; this command asks for $(SIGNER_MODE) signing."; \
-		echo "   Keep the same TMKMS value, or switch on a fresh chain: make reinit$(if $(filter 1,$(TMKMS)), TMKMS=1,)"; \
+		echo "   Keep the same TMKMS/GNOKMS value, switch on a fresh chain (make reinit$(if $(filter 1,$(TMKMS)), TMKMS=1,)$(if $(filter 1,$(GNOKMS)), GNOKMS=1,)),"; \
+		echo "   or move between tmkms and gnokms with make switch-to-gnokms / switch-to-tmkms"; \
 		exit 1; \
 	fi
 
 up: ensure-bootstrap check-signer-mode
+	@# Bind-mounted signer dirs: create them as the user, or Docker creates them as root.
+	@mkdir -p tmkms/run gnokms/run
 	docker compose up -d
 	@echo "$(SIGNER_MODE)" > .signer-mode
 
@@ -141,6 +161,32 @@ up-snapshotter: ensure-bootstrap
 
 down:
 	docker compose $(ALL_PROFILES) down
+
+# Import the validator's own consensus key into a gnokey keybase for gnokms
+# (same address, no on-chain change), with a random password file. Uses the
+# tmkms softsign key when it exists, as production does, else the node's
+# priv_validator_key.json. Needs Go on the host (builds ../tools/gnokms-import-key).
+GNOKMS_DIR := gnokms/validator
+gnokms-import:
+	@test ! -e $(GNOKMS_DIR)/keybase || { echo "❌ $(GNOKMS_DIR)/keybase exists: remove it first"; exit 1; }
+	@mkdir -p $(GNOKMS_DIR) gnokms/run && chmod 700 $(GNOKMS_DIR)
+	@umask 077; head -c 24 /dev/urandom | base64 -w0 > $(GNOKMS_DIR)/password; echo >> $(GNOKMS_DIR)/password
+	@addr=$$(jq -r .address validator/gnoland-data/secrets/priv_validator_key.json); \
+	if [ -s tmkms/validator/secrets/consensus.key ]; then src="-tmkms-key $(CURDIR)/tmkms/validator/secrets/consensus.key"; \
+	else src="-priv-validator-key $(CURDIR)/validator/gnoland-data/secrets/priv_validator_key.json"; fi; \
+	cd ../tools/gnokms-import-key && go run . $$src -expect-address $$addr \
+		-home $(CURDIR)/$(GNOKMS_DIR)/keybase -password-stdin < $(CURDIR)/$(GNOKMS_DIR)/password
+	@test -f $(GNOKMS_DIR)/auth_keys.json || docker run --rm --user "$$(id -u):$$(id -g)" \
+		-v "$(CURDIR)/$(GNOKMS_DIR):/gnokms" --entrypoint gnokms "$${GNO_CONTRIBS_IMAGE:-$$(sed -n 's/^GNO_CONTRIBS_IMAGE=//p' .env)}" \
+		auth generate -auth-keys-file /gnokms/auth_keys.json
+
+# Move `validator` between tmkms and gnokms on the running chain, carrying the
+# double-sign state across (see signer-switch.sh).
+switch-to-gnokms:
+	./signer-switch.sh gnokms
+
+switch-to-tmkms:
+	./signer-switch.sh tmkms
 
 reinit: clean-db
 	./reinit-chain.sh
@@ -184,7 +230,7 @@ clean-all: clean-db
 		        validator/genesis.json validator2/genesis.json validator3/genesis.json validator4/genesis.json snapshotter/genesis.json \
 		        validator/config.toml validator2/config.toml validator3/config.toml validator4/config.toml snapshotter/config.toml \
 		        .gnokey-dev genesis.json genesis_balances.txt config.toml .env .devaddrs.mk .signer-mode \
-		        tmkms/*/secrets tmkms/run snapshots \
+		        tmkms/*/secrets tmkms/run gnokms snapshots \
 		        init-govdao.gno propose-validator4.gno'
 	@echo "✅ Clean. Run 'make full-reinit' to regenerate everything from scratch."
 

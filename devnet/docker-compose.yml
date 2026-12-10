@@ -19,6 +19,8 @@ services:
       - ./validator/gnoland-data:/gnoroot/gnoland-data
       # tmkms sidecar: shared dir where gnoland creates the privval socket
       - ./tmkms/run:/run/gnoland
+      # gnokms sidecar: shared dir where gnokms creates its socket
+      - ./gnokms/run:/run/gnokms
     entrypoint: /entrypoint.sh
     environment:
       MONIKER: "samourai-crew-1"
@@ -30,6 +32,10 @@ services:
       # in the "tmkms" profile. Set both together: 'make up TMKMS=1' does.
       TMKMS_CHAIN_ID: "dev"
       TMKMS_LISTEN_ADDR: "${TMKMS_LISTEN_ADDR:-}"
+      # gnokms instead (profile "gnokms", 'make up GNOKMS=1'): the node dials
+      # the gnokms socket. Never set together with TMKMS_LISTEN_ADDR.
+      GNOKMS_SERVER_ADDR: "${GNOKMS_SERVER_ADDR:-}"
+      GNOKMS_AUTHORIZED_KEYS: "${GNOKMS_AUTHORIZED_KEYS:-}"
 
   # tmkms signer for `validator` (softsign backend, Unix-socket transport).
   # It dials the socket gnoland creates; reconnect=true makes it retry until
@@ -46,6 +52,29 @@ services:
     volumes:
       - ./tmkms/validator:/tmkms
       - ./tmkms/run:/run/gnoland
+
+  # gnokms signer for `validator` (gnokey keybase backend). gnokms listens,
+  # the node dials it: Unix socket by default, or TCP with mutual auth
+  # (GNOKMS_LISTENER=tcp://0.0.0.0:26700, auth keys in gnokms/validator/).
+  # The keybase and its password file are made by 'make gnokms-import' from
+  # the validator's own key (same address). Opt-in (profile "gnokms").
+  # gnokms keeps no double-sign state: the node does, in
+  # priv_validator_state.json.
+  gnokms:
+    image: "${GNO_CONTRIBS_IMAGE:-gno-contribs:local}"
+    restart: on-failure
+    profiles: ["gnokms"]
+    user: "${DOCKER_USER:-1000:1000}"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        exec gnokms gnokey validator -home /gnokms/keybase
+        -listener ${GNOKMS_LISTENER:-unix:///run/gnokms/gnokms.sock}
+        -auth-keys-file /gnokms/auth_keys.json -log-format json
+        -insecure-password-stdin < /gnokms/password
+    volumes:
+      - ./gnokms/validator:/gnokms
+      - ./gnokms/run:/run/gnokms
 
   validator2:
     image: "${GNO_IMAGE:-gno-validator:local}"
