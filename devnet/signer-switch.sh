@@ -75,10 +75,24 @@ echo "$(ts) stopping both signers and the validator"
 docker compose --profile tmkms --profile gnokms stop tmkms gnokms validator
 running="$(docker compose --profile tmkms --profile gnokms ps -q --status running tmkms gnokms validator)"
 [ -z "$running" ] || die "a signer or the validator still runs: not touching any state"
+# From here the chain is in neither mode: 'make up' and autoheal refuse to run
+# until this script writes the new mode at the end. If it stops half-way, check
+# both state files and the backups, then write the mode by hand.
+echo "switching-to-$target" >.signer-mode
 cp -p "$node_state" "$backup/" 2>/dev/null || true
 cp -p "$kms_state" "$backup/" 2>/dev/null || true
 echo "    state backups in $backup/"
 
+
+# put_state TMP DEST: flush TMP, rename it to DEST, flush the directory, and
+# read DEST back, so a crash cannot bring back the old (behind) state.
+put_state() {
+  chmod 600 "$1"
+  sync "$1"
+  mv "$1" "$2"
+  sync "$(dirname "$2")"
+  hr "$2" >/dev/null || die "state written to $2 does not read back"
+}
 
 # ahead H1 R1 H2 R2: true when (H1,R1) > (H2,R2).
 ahead() { [ "$1" -gt "$3" ] || { [ "$1" -eq "$3" ] && [ "$2" -gt "$4" ]; }; }
@@ -94,8 +108,7 @@ if [ "$target" = gnokms ]; then
     echo "    node state ($nh/$nr) is ahead of tmkms ($kh/$kr): kept as is"
   else
     jq -n --arg h "$kh" --arg r "$kr" '{height: $h, round: $r, step: 3}' >"$node_state.tmp"
-    chmod 600 "$node_state.tmp"
-    mv "$node_state.tmp" "$node_state"
+    put_state "$node_state.tmp" "$node_state"
     echo "    node state <- tmkms: $(jq -c . "$node_state")"
   fi
   rm -f gnokms/run/gnokms.sock
@@ -108,8 +121,7 @@ else
     placeholder=FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF
     jq -cn --arg h "$nh" --arg r "$nr" --arg p "$placeholder" \
       '{height: $h, round: $r, step: 2, block_id: {hash: $p, parts: {total: 1, hash: $p}}}' >"$kms_state.tmp"
-    chmod 600 "$kms_state.tmp"
-    mv "$kms_state.tmp" "$kms_state"
+    put_state "$kms_state.tmp" "$kms_state"
     echo "    tmkms state <- node: $(jq -c . "$kms_state")"
   fi
   TMKMS_LISTEN_ADDR=unix:///run/gnoland/privval.sock GNOKMS_SERVER_ADDR='' \

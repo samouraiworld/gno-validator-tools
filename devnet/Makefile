@@ -141,12 +141,13 @@ check-signer-mode:
 
 up: ensure-bootstrap check-signer-mode
 	@# Bind-mounted signer dirs: create them as the user, or Docker creates them as root.
-	@mkdir -p tmkms/run gnokms/run
+	@mkdir -p tmkms/run gnokms/run && chmod 700 gnokms/run
 ifeq ($(GNOKMS),1)
 	@test -d $(GNOKMS_DIR)/keybase/data -a -s $(GNOKMS_DIR)/password -a -s $(GNOKMS_DIR)/auth_keys.json \
 		|| { echo "❌ GNOKMS=1: no keybase, password or auth_keys.json in $(GNOKMS_DIR): run 'make gnokms-import'"; exit 1; }
 	@# A socket left by an unclean exit makes gnokms fail with "address already in use".
-	@rm -f gnokms/run/gnokms.sock
+	@# Never remove the socket of a gnokms that still runs.
+	@test -n "$$(docker compose --profile gnokms ps -q --status running gnokms)" || rm -f gnokms/run/gnokms.sock
 endif
 	docker compose up -d
 	@echo "$(SIGNER_MODE)" > .signer-mode
@@ -175,7 +176,11 @@ down:
 GNOKMS_DIR := gnokms/validator
 gnokms-import:
 	@test ! -e $(GNOKMS_DIR)/keybase || { echo "❌ $(GNOKMS_DIR)/keybase exists: remove it first"; exit 1; }
-	@mkdir -p $(GNOKMS_DIR) gnokms/run && chmod 700 $(GNOKMS_DIR)
+	@mkdir -p $(GNOKMS_DIR) gnokms/run && chmod 700 $(GNOKMS_DIR) gnokms/run
+	@# Auth keys first: the keybase is the last thing put in place, so a failed run can be retried.
+	@test -f $(GNOKMS_DIR)/auth_keys.json || { img="$${GNO_CONTRIBS_IMAGE:-$$(sed -n 's/^GNO_CONTRIBS_IMAGE=//p' .env)}"; \
+		docker run --rm --user "$$(id -u):$$(id -g)" -v "$(CURDIR)/$(GNOKMS_DIR):/gnokms" --entrypoint gnokms \
+		"$${img:-gno-contribs:local}" auth generate -auth-keys-file /gnokms/auth_keys.json; }
 	@umask 077; head -c 24 /dev/urandom | base64 -w0 > $(GNOKMS_DIR)/password; echo >> $(GNOKMS_DIR)/password
 	@addr=$$(jq -r .address validator/gnoland-data/secrets/priv_validator_key.json); \
 	case "$$addr" in g1*) ;; *) echo "❌ cannot read the validator address"; exit 1;; esac; \
@@ -186,9 +191,6 @@ gnokms-import:
 		-home $(CURDIR)/$(GNOKMS_DIR)/keybase.tmp -password-stdin < $(CURDIR)/$(GNOKMS_DIR)/password ) \
 		|| { rm -rf $(CURDIR)/$(GNOKMS_DIR)/keybase.tmp; exit 1; }; \
 	mv $(CURDIR)/$(GNOKMS_DIR)/keybase.tmp $(CURDIR)/$(GNOKMS_DIR)/keybase
-	@test -f $(GNOKMS_DIR)/auth_keys.json || docker run --rm --user "$$(id -u):$$(id -g)" \
-		-v "$(CURDIR)/$(GNOKMS_DIR):/gnokms" --entrypoint gnokms "$${GNO_CONTRIBS_IMAGE:-$$(sed -n 's/^GNO_CONTRIBS_IMAGE=//p' .env)}" \
-		auth generate -auth-keys-file /gnokms/auth_keys.json
 
 # Move `validator` between tmkms and gnokms on the running chain, carrying the
 # double-sign state across (see signer-switch.sh).

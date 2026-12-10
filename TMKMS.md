@@ -455,6 +455,11 @@ alpha (`gno.land/cmd/gnoland/TMKMS.md` in gno); in gno v1.8.1 it decrypts the
 key on every signature (about 200 ms each, fixed upstream by gnolang/gno#6587,
 not yet released). It ships in the `ghcr.io/gnolang/gno/gnocontribs` image.
 
+> **Status:** keep tmkms for a validator with material stake. Upstream says
+> gnokms is not for material stake, and it has no double-sign guard of its own
+> (below). This section is the tested procedure for the day that changes, and
+> for testnets.
+
 What differs from tmkms:
 
 | aspect | tmkms | gnokms |
@@ -499,7 +504,9 @@ Procedure (rehearsed on the devnet: `make gnokms-import`, `make switch-to-gnokms
    that no tmkms process is left. Only then touch a state file.
 4. Write `gnoland-data/secrets/priv_validator_state.json` as
    `{"height": "<tmkms height>", "round": "<tmkms round>", "step": 3}` from
-   tmkms's `consensus_state.json`. Keep a copy of both files.
+   tmkms's `consensus_state.json`. Keep a copy of both files. Write to a
+   temporary file, `sync` it, rename it into place, then `sync` the directory,
+   so a power cut cannot bring the old file back.
 5. In `.env`: empty `TMKMS_*`, set `GNOKMS_SERVER_ADDR` (and
    `GNOKMS_AUTHORIZED_KEYS` on TCP). Start gnokms
    (`gnokms gnokey <key> -home <keybase> -listener <addr> -insecure-password-stdin < <password file>`),

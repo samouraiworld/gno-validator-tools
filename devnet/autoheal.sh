@@ -112,6 +112,11 @@ echo "==> Using snapshot: $LATEST"
 # --- 3. Validator-only local safety check (anti-double-sign) ----------------
 SIGNER_SVCS="validator"
 if [ "$NODE" = "validator" ]; then
+  case "$(cat .signer-mode 2>/dev/null)" in
+    switching-*)
+      alert "restore-aborted" "$NODE: a signer switch is in progress or stopped half-way (.signer-mode) — refusing to restore. Manual intervention required."
+      exit 1 ;;
+  esac
   if ! SIGNER="$(validator_signer)"; then
     alert "restore-aborted" "$NODE: cannot read the validator container's signer mode (local, tmkms or gnokms) — refusing to restore. Manual intervention required."
     exit 1
