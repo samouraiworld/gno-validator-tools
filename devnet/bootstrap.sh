@@ -89,7 +89,7 @@ for node in "${NODES[@]}"; do
 done
 
 echo "==> [tmkms] Preparing signer material for tmkms-backed nodes"
-mkdir -p tmkms/run   # shared dir where gnoland creates the privval socket (0600)
+mkdir -p tmkms/run gnokms/run && chmod 700 gnokms/run   # shared socket dirs (tmkms: gnoland creates privval.sock; gnokms: gnokms creates gnokms.sock)
 for node in "${TMKMS_NODES[@]}"; do
   secdir="tmkms/$node/secrets"
   mkdir -p "$secdir"

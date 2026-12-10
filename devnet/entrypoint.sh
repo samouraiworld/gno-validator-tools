@@ -37,6 +37,13 @@ gnoland config set rpc.laddr "tcp://0.0.0.0:26657"
 gnoland config set telemetry.service_instance_id "${MONIKER}"
 gnoland config set telemetry.exporter_endpoint "otel-collector:4317"
 
+# One external signer at most: gnoland refuses tmkms_listener and remote_signer
+# together, so stop here with a clear message before writing either.
+if [ -n "${TMKMS_LISTEN_ADDR}" ] && [ -n "${GNOKMS_SERVER_ADDR}" ]; then
+  echo "[entrypoint] GNOKMS_SERVER_ADDR and TMKMS_LISTEN_ADDR are both set: pick one signer" >&2
+  exit 1
+fi
+
 # tmkms mode (opt-in via TMKMS_LISTEN_ADDR): externalize consensus signing to a
 # tmkms sidecar instead of signing locally with priv_validator_key.json.
 # The 4 tmkms_listener fields must be written with listen_addr LAST — a
@@ -52,6 +59,26 @@ if [ -n "${TMKMS_LISTEN_ADDR}" ]; then
     gnoland config set consensus.priv_validator.tmkms_listener.allowed_kms_pubkeys "${TMKMS_ALLOWED_KMS_PUBKEYS}"
   fi
   gnoland config set consensus.priv_validator.tmkms_listener.listen_addr "${TMKMS_LISTEN_ADDR}"
+fi
+
+# gnokms mode (opt-in via GNOKMS_SERVER_ADDR): the node DIALS the gnokms
+# sidecar (the reverse of tmkms, which dials the node). With gnokms the node
+# keeps the double-sign state itself (priv_validator_state.json).
+# Anything but unix:// is TCP for gnoland and needs the gnokms identity pin
+# ('gnokms auth identity -raw'): an empty list accepts any server.
+if [ -n "${GNOKMS_SERVER_ADDR}" ]; then
+  case "${GNOKMS_SERVER_ADDR}" in
+    unix://*) ;;
+    *)
+      if [ -z "${GNOKMS_AUTHORIZED_KEYS}" ]; then
+        echo "[entrypoint] GNOKMS_SERVER_ADDR is not unix://: set GNOKMS_AUTHORIZED_KEYS" >&2
+        exit 1
+      fi
+      gnoland config set consensus.priv_validator.remote_signer.tcp_authorized_keys "${GNOKMS_AUTHORIZED_KEYS}" || exit 1
+      ;;
+  esac
+  echo "[entrypoint] gnokms mode enabled → server_address=${GNOKMS_SERVER_ADDR}"
+  gnoland config set consensus.priv_validator.remote_signer.server_address "${GNOKMS_SERVER_ADDR}" || exit 1
 fi
 
 exec gnoland start --skip-genesis-sig-verification --genesis="./gnoland-data/genesis.json" --log-level=${LOG_LEVEL} --log-format=json

@@ -154,6 +154,32 @@ chain's mode in `.signer-mode` and `make up` refuses a different one, even after
 > the `allowed_kms_pubkeys` pin that TCP requires), see
 > [`../tmkms-lab/`](../tmkms-lab/).
 
+## gnokms sidecar (tmkms to gnokms switch rehearsal)
+
+`validator` can also sign through gnokms (profile `gnokms`, Unix socket
+`gnokms/run/gnokms.sock`), with its own key: same address, no on-chain change.
+gnokms runs from `GNO_CONTRIBS_IMAGE`. This rehearses the production switch of
+[`../TMKMS.md` §11](../TMKMS.md#11-switching-to-gnokms-same-key).
+
+```bash
+make up TMKMS=1            # chain signs through tmkms
+make gnokms-import         # keybase + password + auth keys in gnokms/validator/ (needs Go)
+make switch-to-gnokms      # stop tmkms + validator, carry the sign state, start gnokms + validator
+make status                # validator keeps signing
+make switch-to-tmkms       # rollback, same carry in the other direction
+```
+
+The switch carries the last signed height and round from tmkms's
+`consensus_state.json` into the node's `priv_validator_state.json` (gnokms keeps
+no double-sign state of its own), and back on rollback. State copies go to
+`incidents/signer-switch-*/`. `.signer-mode` follows the switch, so later
+lifecycle commands need the matching flag (`GNOKMS=1` or `TMKMS=1`).
+`TMKMS=1 GNOKMS=1` together is refused.
+
+On this 3-validator devnet our validator is needed for quorum, so any signing
+gap stalls the chain until it signs again. With gnokms from gno v1.8.1, blocks
+take about 0.5 s longer (the key is decrypted on each signature).
+
 ## Resetting the chain
 
 Two levels of reset, both wrapped by the `Makefile`:

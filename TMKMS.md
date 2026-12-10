@@ -447,6 +447,90 @@ docker compose logs -f validator   # "Committed state", height climbing from 1
 
 ---
 
+## 11. Switching to gnokms (same key)
+
+[gnokms](https://github.com/gnolang/gno/tree/master/contribs/gnokms) is gno's own
+remote signer. It signs with a key held in a gnokey keybase. Upstream rates it
+alpha (`gno.land/cmd/gnoland/TMKMS.md` in gno); in gno v1.8.1 it decrypts the
+key on every signature (about 200 ms each, fixed upstream by gnolang/gno#6587,
+not yet released). It ships in the `ghcr.io/gnolang/gno/gnocontribs` image.
+
+> **Status:** keep tmkms for a validator with material stake. Upstream says
+> gnokms is not for material stake, and it has no double-sign guard of its own
+> (below). This section is the tested procedure for the day that changes, and
+> for testnets.
+
+What differs from tmkms:
+
+| aspect | tmkms | gnokms |
+| --- | --- | --- |
+| who dials | tmkms dials the node (`TMKMS_LISTEN_ADDR`) | the node dials gnokms (`GNOKMS_SERVER_ADDR`) |
+| key | softsign `consensus.key` (32-byte seed) | gnokey keybase, password-encrypted |
+| double-sign state | tmkms `consensus_state.json` | the node's `priv_validator_state.json` (gnokms keeps none) |
+| TCP auth | `TMKMS_ALLOWED_KMS_PUBKEYS` | `gnokms auth` + `GNOKMS_AUTHORIZED_KEYS` |
+
+The validator keeps its key and its address: no on-chain change. gnoland refuses
+both signers at once, so the node only ever talks to one.
+
+**gnokms itself has no double-sign guard.** It signs whatever an authorized
+client sends; only the node's state file stops a second vote, and only for
+requests that go through that node. Anyone holding the validator's
+`node_key.json` (the identity gnokms authorizes on TCP) or able to write to its
+Unix socket can get conflicting signatures. So: keep the socket directory
+`0700`, owned by the uid both containers run as, and mounted only into the
+validator and gnokms; on TCP, open the gnokms port to the validator's address
+only; protect `node_key.json` like the consensus key. tmkms checks height,
+round and step itself; gnokms does not (upstream work, not released).
+
+**The sign state does not follow on its own.** In tmkms mode the node leaves
+`priv_validator_state.json` untouched, so it is stale at the switch. Copy the
+last signed height and round across, with both signers and the node stopped.
+Step numbers differ: tmkms 0/1/2 (propose/prevote/precommit), gnoland 1/2/3.
+Write the highest step, so the node never signs that height and round again.
+
+Procedure (rehearsed on the devnet: `make gnokms-import`, `make switch-to-gnokms`,
+`make switch-to-tmkms`, see `devnet/signer-switch.sh`):
+
+1. Import the key: build `tools/gnokms-import-key` against the gno version the
+   node runs, then
+   `gnokms-import-key -tmkms-key consensus.key -expect-address <g1 validator address> -home <keybase>`.
+   It refuses a key whose address differs. Store the keybase password in a
+   `0600` file that ends with a newline (gnokms reads one line).
+2. TCP only: `gnokms auth generate`, note `gnokms auth identity -raw` (the
+   bare `gpub1…` key for `GNOKMS_AUTHORIZED_KEYS`), and
+   `gnokms auth authorized add <gnoland secrets get node_id.pub_key>`.
+3. Stop tmkms, then the validator. Disable tmkms where it runs (its
+   `restart: always`, or its systemd unit, possibly on another host) and check
+   that no tmkms process is left. Only then touch a state file.
+4. Write `gnoland-data/secrets/priv_validator_state.json` as
+   `{"height": "<tmkms height>", "round": "<tmkms round>", "step": 3}` from
+   tmkms's `consensus_state.json`. Keep a copy of both files. Write to a
+   temporary file, `sync` it, rename it into place, then `sync` the directory,
+   so a power cut cannot bring the old file back.
+5. In `.env`: empty `TMKMS_*`, set `GNOKMS_SERVER_ADDR` (and
+   `GNOKMS_AUTHORIZED_KEYS` on TCP). Start gnokms
+   (`gnokms gnokey <key> -home <keybase> -listener <addr> -insecure-password-stdin < <password file>`),
+   then the validator.
+6. Check: the start log shows the remote signer, our address precommits in each
+   new block, missed blocks back to the usual rate.
+7. Keep tmkms disabled (step 3). It cannot sign while the node does not
+   listen for it, but a restarted tmkms is one config change away from a
+   second signer.
+
+Rollback: stop gnokms and the validator, write tmkms's `consensus_state.json`
+from the node's `priv_validator_state.json` as
+`{"height": "<node height>", "round": "<node round>", "step": 2, "block_id": {"hash": "<64 x F>", "parts": {"total": 1, "hash": "<64 x F>"}}}`,
+restore the `TMKMS_*` values, start tmkms then the validator. The placeholder
+`block_id` matches no real block, so tmkms refuses both a block vote and a nil
+vote at that height and round; with `"block_id": null` it would accept a nil
+precommit there. In both directions, never write a state that is behind the
+one already in the destination file.
+
+Never: run the same key on two nodes; reset either state file on a live chain;
+switch during a halt or an upgrade window.
+
+---
+
 ## References
 
 - `roles/tmkms/README.md` — role internals, variables.

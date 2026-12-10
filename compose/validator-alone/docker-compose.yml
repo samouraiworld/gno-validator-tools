@@ -43,6 +43,9 @@ services:
       TMKMS_CHAIN_ID: "${TMKMS_CHAIN_ID:-}"
       TMKMS_LISTEN_ADDR: "${TMKMS_LISTEN_ADDR:-}"
       TMKMS_ALLOWED_KMS_PUBKEYS: "${TMKMS_ALLOWED_KMS_PUBKEYS:-}"
+      # gnokms instead of tmkms (never both): the node dials gnokms.
+      GNOKMS_SERVER_ADDR: "${GNOKMS_SERVER_ADDR:-}"
+      GNOKMS_AUTHORIZED_KEYS: "${GNOKMS_AUTHORIZED_KEYS:-}"
 
   otel-collector:
     image: otel/opentelemetry-collector-contrib:latest
