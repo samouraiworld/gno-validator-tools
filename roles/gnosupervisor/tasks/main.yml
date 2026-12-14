@@ -10,6 +10,8 @@
       - gnosupervisor_nodes | length > 0
       - gnosupervisor_ledger_sha256 is match('^[0-9a-f]{64}$')
       - gnosupervisor_ledger_gno_commit is match('^[0-9a-f]{40}$')
+      - gnosupervisor_ready_timeout | string is match('^[1-9][0-9]*$')
+      - gnosupervisor_ready_timeout | int >= 30
       # One override file per deploy dir: one supervised node per dir.
       - gnosupervisor_nodes | map(attribute='dir', default='')
           | map('regex_replace', '/+$', '') | unique | length == gnosupervisor_nodes | length
@@ -19,7 +21,8 @@
     fail_msg: >-
       Set gnosupervisor_nodes for this host (one node per dir), the ledger pin
       gnosupervisor_ledger_gno_commit (40 hex) and gnosupervisor_ledger_sha256
-      (64 hex) for a ledger that records every halt the chain has crossed, and
+      (64 hex) for a ledger that records every halt the chain has crossed,
+      gnosupervisor_ready_timeout as 30 seconds or more, and
       either gnosupervisor_image as name@sha256:<digest> or
       gnosupervisor_version as a full 40-character commit.
 

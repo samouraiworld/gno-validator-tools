@@ -27,7 +27,8 @@ Per host (`gnosupervisor_enabled: true` and `gnosupervisor_nodes`):
    refuses to act while a snapshot or an autoheal run is in progress, and
    starts the paused timers again at the end, even after a failure. The paused
    timers are written to `/var/lib/gnosupervisor/paused-timers` first, so a run
-   killed halfway leaves them for the next run to start.
+   killed halfway leaves them for the next run to start (except the autoheal
+   timer while the role's marker says it turned that timer off).
 3. For each node with `state: present`:
    - checks the node is deployed and that its `gnoland-data/config/config.toml`
      is one the supervisor runs: pebbledb, `halt_height = 0`,
@@ -37,17 +38,26 @@ Per host (`gnosupervisor_enabled: true` and `gnosupervisor_nodes`):
    - renders the override, checks it with `docker compose config`, then runs
      `docker compose up -d --no-deps <service>`. Compose recreates the container
      when the override, the image or the ledger changed (the ledger's sha256 is
-     a label), and leaves it alone otherwise. An interrupted run is repaired by
-     the next one. A stopped container is started only when its files changed:
-     an operator stop (a validator in maintenance, a prepare-only halt) stays a
-     stop.
+     a label), and leaves it alone otherwise. A stopped container, or one
+     removed by `docker compose down`, is brought up only when its files
+     changed: an operator stop (a validator in maintenance, a prepare-only
+     halt) stays a stop. A run killed during the recreate can leave no
+     container: run `docker compose up -d --no-deps <service>` by hand.
    - after a recreate, waits until the supervisor runs and has started gnoland
      (no restart, `starting gnoland` in its log, `--heal` as asked). If it does
-     not within 90 s, the role puts the previous override back, recreates the
-     container from it, and fails. The autoheal timer is never left off beside
-     a node the supervisor does not heal, nor on beside one it heals.
+     not within `gnosupervisor_ready_timeout` (300 s), the role puts the
+     previous override and ledger back, brings the container back to them, and
+     fails. A container the run did not recreate is only checked for running
+     the supervisor image with `--heal` as asked. The autoheal timer is never
+     left off beside a node the supervisor does not heal, nor on beside one it
+     heals.
+   - on any failure after a file changed, puts the previous override and
+     ledger back. It brings the container back to them only if the container
+     was running or the run had already recreated it; a container that was not
+     running before stays not running.
 4. For each node with `state: absent`: removes the override, recreates the
-   container with its plain image, then removes the ledger copy. It refuses
+   container with its plain image, then removes the ledger copy. A failure
+   puts the override and the ledger back, as above. It refuses
    during a switch or a restore, and, unless the node has
    `plain_image_confirmed: true`, when the supervisor's state file records a
    live switch, a pending halt or a stop the operator lifts (see "Rollback").
@@ -63,8 +73,10 @@ and accepts one supervised node per deploy dir (one override file per dir).
 ## One healer per node
 
 The Ansible autoheal timer (`gno-autoheal-check.timer`, roles/autoheal) heals
-exactly one node per host: the node whose dir and service its `autoheal.sh`
-names (on a sentry host: the sentry, never the snapshotter).
+exactly one node per host: the node whose dir its unit runs `check-stuck.sh`
+from (`ExecStart`), when the `autoheal.sh` in that dir names the node's service
+(on a sentry host: the sentry, never the snapshotter). An `autoheal.sh` left in
+another dir by an earlier install does not count.
 
 - When a node with `heal: true` is that node, the role turns the timer off
   (stopped and disabled) once the container runs the supervisor with `--heal`.
@@ -83,8 +95,9 @@ names (on a sentry host: the sentry, never the snapshotter).
   and the timer would restore a snapshot taken below the halt. In
   prepare-only, the node stops at the halt and the timer takes no action on a
   stopped node.
-- Write `dir` exactly as `autoheal_deploy_dir` (no trailing slash): the role
-  compares the two as strings.
+- Write `dir` exactly as `autoheal_deploy_dir` (no trailing slash). The role
+  resolves both paths to find the healed node, then fails if the two are
+  spelled differently (for example through a symlink).
 
 With `gnosupervisor_recreate: false`, the role only stages the files, leaves the
 timer as it is, and refuses `heal: true` and `state: absent`.
@@ -102,6 +115,7 @@ The full list, with comments, is in `defaults/main.yml`. Set them per host
 | `gnosupervisor_image` | `""` | published image `name@sha256:…` instead of a local build |
 | `gnosupervisor_ledger_gno_commit` / `gnosupervisor_ledger_sha256` | required | pinned upgrade ledger; set both together |
 | `gnosupervisor_recreate` | `true` | run `docker compose up -d` for each node |
+| `gnosupervisor_ready_timeout` | `300` | seconds to wait after a recreate for the supervisor to start gnoland |
 | `gnosupervisor_gnoland_args` | as the plain entrypoint | flags after `--` for `gnoland start` |
 
 Keys of a `gnosupervisor_nodes` entry:

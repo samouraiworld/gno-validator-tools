@@ -43,10 +43,15 @@ gnosupervisor_cache_root: "/var/cache/gnosupervisor"
 gnosupervisor_state_dir: "/var/lib/gnosupervisor"
 
 # Run `docker compose up -d --no-deps <service>` for every node (compose only
-# recreates a container whose config, image or ledger changed, and starts a
-# stopped one). false: stage only, the operator recreates it; heal cannot be
-# turned on then (the autoheal timer is left as it is, see README.md).
+# recreates a container whose config, image or ledger changed; a stopped or
+# removed container is brought up only when its files changed). false: stage
+# only, the operator recreates it; heal cannot be turned on then (the autoheal
+# timer is left as it is, see README.md).
 gnosupervisor_recreate: true
+
+# Seconds to wait, after a recreate, for the supervisor to run and start
+# gnoland. A first start may download and verify a release: allow for it.
+gnosupervisor_ready_timeout: 300
 
 # Arguments passed to `gnoland start` after `--`, the same flags the plain
 # entrypoint uses (the supervisor sets --genesis, --data-dir, --gnoroot-dir).
