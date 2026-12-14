@@ -116,6 +116,16 @@
     _gnosupervisor_timer_off: "{{ _heals_this | bool and _supervisor_heals | bool }}"
     _gnosupervisor_timer_back: "{{ _heals_this | bool and _marker_is_ours | bool and not _supervisor_heals | bool }}"
 
+# Turning the timer back on needs a container recreated without --heal.
+- name: Refuse turning the autoheal timer back on without the recreate
+  ansible.builtin.assert:
+    that:
+      - gnosupervisor_recreate | bool or not _gnosupervisor_timer_back
+    fail_msg: >-
+      {{ _gnosupervisor_n.dir }} {{ _gnosupervisor_n.service }}: heal goes off
+      here, which turns the Ansible autoheal timer back on; that needs
+      gnosupervisor_recreate: true (the running container still heals).
+
 # Fail closed: a dir spelled differently from autoheal_deploy_dir would hide
 # that the timer heals this node.
 - name: Refuse a dir spelled differently from the autoheal timer's
@@ -285,15 +295,18 @@
       loop: "{{ _gnosupervisor_paused }}"
       changed_when: false
 
+    # Both services are oneshot: a run in progress is "activating", not "active".
     - name: Check that no snapshot or autoheal run is in progress
       ansible.builtin.command:
-        argv: [systemctl, is-active, --quiet, "{{ item }}"]
+        argv: [systemctl, show, --property=ActiveState, --value, "{{ item }}"]
       loop:
         - gno-autoheal-check.service
         - gno-snapshot.service
       register: _gnosupervisor_busy
       changed_when: false
-      failed_when: _gnosupervisor_busy.rc == 0
+      failed_when: >-
+        _gnosupervisor_busy.rc != 0
+        or _gnosupervisor_busy.stdout | trim in ['active', 'activating', 'deactivating', 'reloading']
       check_mode: false
 
     - name: Read the node's container state
