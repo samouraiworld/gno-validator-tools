@@ -22,34 +22,39 @@
       - _gnosupervisor_n.dir is defined and _gnosupervisor_n.dir is match('^(/[A-Za-z0-9_][A-Za-z0-9._-]*)+$')
       - _gnosupervisor_n.data_dir is match('^(/[A-Za-z0-9_][A-Za-z0-9._-]*)+$')
       - _gnosupervisor_n.role in ['sentry', 'snapshotter', 'validator']
+      # The validator gate must hold whatever the role says: the service is what runs.
+      - (_gnosupervisor_n.service == 'validator') == (_gnosupervisor_n.role == 'validator')
       - _gnosupervisor_n.state in ['present', 'absent']
       - _gnosupervisor_n.role != 'validator' or _gnosupervisor_n.allow_validator | bool
       - _gnosupervisor_n.prepare_only | type_debug == 'bool'
       - _gnosupervisor_n.heal | type_debug == 'bool'
-      - not _gnosupervisor_n.heal or gnosupervisor_recreate | bool
+      # Heal and rollback act on the running container: they need the recreate.
+      - gnosupervisor_recreate | bool or not (_gnosupervisor_n.heal or _gnosupervisor_n.state == 'absent')
       - _gnosupervisor_n.extra_args | type_debug == 'list'
       - _gnosupervisor_n.node_name is match('^[A-Za-z0-9._-]+$')
       - _gnosupervisor_n.trusted_peers is match('^[A-Za-z0-9,]*$')
-      - _gnosupervisor_n.stuck_after is match('^[0-9]+(ms|s|m|h)$')
-      - _gnosupervisor_n.downtime_alert_after is match('^[0-9]+(ms|s|m|h)$')
-      - _gnosupervisor_n.max_restarts_per_hour | string is match('^[0-9]+$')
-      - _gnosupervisor_n.missed_blocks_alert | string is match('^[0-9]+$')
+      # gnosupervisor run: --stuck-after at least 1m, --max-restarts-per-hour at least 1.
+      - _gnosupervisor_n.stuck_after is match('^([1-9][0-9]*m|[1-9][0-9]*h)$')
+      - _gnosupervisor_n.downtime_alert_after is match('^[1-9][0-9]*(s|m|h)$')
+      - _gnosupervisor_n.max_restarts_per_hour | string is match('^[1-9][0-9]*$')
+      - _gnosupervisor_n.missed_blocks_alert | string is match('^[1-9][0-9]*$')
       # Docker-published ports bypass ufw: localhost only.
       - _gnosupervisor_n.metrics_bind | length == 0 or _gnosupervisor_n.metrics_bind is match('^127\.0\.0\.1:[0-9]{1,5}$')
     fail_msg: >-
       gnosupervisor_nodes entry {{ gnosupervisor_node }}: needs service, an
-      absolute dir without trailing slash, role sentry|snapshotter|validator,
-      state present|absent, boolean prepare_only/heal (heal needs
-      gnosupervisor_recreate: true), allow_validator: true for a validator
-      (validator last, see roles/gnosupervisor/README.md), metrics_bind as
-      127.0.0.1:<port>, and well-formed node_name, trusted_peers, durations
-      and counts.
+      absolute dir without trailing slash, role sentry|snapshotter|validator
+      (validator exactly for the validator service, with allow_validator: true;
+      validator last, see roles/gnosupervisor/README.md), state present|absent,
+      boolean prepare_only/heal (heal and absent need gnosupervisor_recreate:
+      true), metrics_bind as 127.0.0.1:<port>, stuck_after of 1m or more,
+      counts of 1 or more, and well-formed node_name and trusted_peers.
 
 - name: Set the node's file paths
   ansible.builtin.set_fact:
     _gnosupervisor_override: "{{ _gnosupervisor_n.dir }}/docker-compose.override.yml"
     _gnosupervisor_ledger: "{{ _gnosupervisor_n.dir }}/gnosupervisor-upgrades.json"
     _gnosupervisor_marker: "{{ gnosupervisor_state_dir }}/autoheal-timer-off"
+    _gnosupervisor_paused_file: "{{ gnosupervisor_state_dir }}/paused-timers"
 
 # --- Never overwrite an override this role did not write ------------------------
 - name: Look for an existing compose override
@@ -73,9 +78,9 @@
       Move it aside by hand first.
 
 # --- Which node the Ansible autoheal timer heals ------------------------------------
-# roles/autoheal heals ONE node per host: autoheal.sh in that node's dir holds
-# its DEPLOY_DIR and SERVICE. One healer per node: the timer is turned off only
-# when the supervisor heals that same node.
+# roles/autoheal heals ONE node per host and renders autoheal.sh in that node's
+# dir, with its DEPLOY_DIR and SERVICE. One healer per node: the timer is
+# turned off only when the supervisor heals that same node.
 - name: Look for the Ansible autoheal unit and this node's autoheal.sh
   ansible.builtin.stat:
     path: "{{ item }}"
@@ -100,16 +105,27 @@
 - name: Work out what the autoheal timer must do
   vars:
     _script: "{{ (_gnosupervisor_ah_script.content | default('') | b64decode) if _gnosupervisor_ah_script is not skipped else '' }}"
-    _heals_this: >-
-      {{ ('DEPLOY_DIR="' ~ _gnosupervisor_n.dir ~ '"') in _script and ('SERVICE="' ~ _gnosupervisor_n.service ~ '"') in _script }}
+    _heals_this: "{{ ('SERVICE=\"' ~ _gnosupervisor_n.service ~ '\"') in _script }}"
     _marker_is_ours: >-
       {{ _gnosupervisor_ah_stat.results[2].stat.exists
          and (_gnosupervisor_marker_content.content | default('') | b64decode | trim) == (_gnosupervisor_n.dir ~ ' ' ~ _gnosupervisor_n.service) }}
     _supervisor_heals: "{{ _gnosupervisor_n.state == 'present' and _gnosupervisor_n.heal }}"
   ansible.builtin.set_fact:
     _gnosupervisor_heals_this: "{{ _heals_this | bool }}"
+    _gnosupervisor_dir_matches: "{{ ('DEPLOY_DIR=\"' ~ _gnosupervisor_n.dir ~ '\"') in _script }}"
     _gnosupervisor_timer_off: "{{ _heals_this | bool and _supervisor_heals | bool }}"
     _gnosupervisor_timer_back: "{{ _heals_this | bool and _marker_is_ours | bool and not _supervisor_heals | bool }}"
+
+# Fail closed: a dir spelled differently from autoheal_deploy_dir would hide
+# that the timer heals this node.
+- name: Refuse a dir spelled differently from the autoheal timer's
+  ansible.builtin.assert:
+    that:
+      - not _gnosupervisor_heals_this or _gnosupervisor_dir_matches
+    fail_msg: >-
+      {{ _gnosupervisor_n.dir }}/autoheal.sh heals service {{ _gnosupervisor_n.service }}
+      but its DEPLOY_DIR is not "{{ _gnosupervisor_n.dir }}". Write dir exactly
+      as autoheal_deploy_dir (or re-render roles/autoheal), then run again.
 
 # check-stuck.sh does not recognise a voted halt: after an automatic switch the
 # node waits at the halt, RPC up, until 2/3 of the power switched, and the
@@ -124,43 +140,52 @@
       Ansible autoheal timer heals: prepare_only: false needs heal: true there
       (the supervisor then heals it and the timer is turned off).
 
-# --- A rollback after a live switch needs the plain image to be that release -------
-- name: Look for the supervisor's state file
-  ansible.builtin.stat:
-    path: "{{ _gnosupervisor_n.data_dir }}/gnosupervisor.state"
-  register: _gnosupervisor_state_stat
-  # Only while the node still runs under the supervisor (override in place).
+# --- A rollback the plain image may not run --------------------------------------
+- name: Check the data dir of a node to roll back
   when:
     - _gnosupervisor_n.state == 'absent'
     - _gnosupervisor_override_stat.stat.exists
+  block:
+    - name: Look for the data dir and the supervisor's state file
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - "{{ _gnosupervisor_n.data_dir }}"
+        - "{{ _gnosupervisor_n.data_dir }}/gnosupervisor.state"
+      register: _gnosupervisor_rb_stat
 
-- name: Read the supervisor's state file
-  ansible.builtin.slurp:
-    src: "{{ _gnosupervisor_n.data_dir }}/gnosupervisor.state"
-  register: _gnosupervisor_state_file
-  when:
-    - _gnosupervisor_n.state == 'absent'
-    - _gnosupervisor_override_stat.stat.exists
-    - _gnosupervisor_state_stat.stat.exists
+    - name: Fail if the data dir is not there (set data_dir for this node)
+      ansible.builtin.assert:
+        that:
+          - _gnosupervisor_rb_stat.results[0].stat.isdir | default(false)
+        fail_msg: >-
+          {{ _gnosupervisor_n.data_dir }} not found: set data_dir for this node
+          (e.g. <dir>/validator/gnoland-data in compose/validator-sentry-tmkms).
 
-- name: Refuse a rollback the plain image may not run
-  vars:
-    _st: "{{ _gnosupervisor_state_file.content | b64decode | from_json }}"
-  ansible.builtin.assert:
-    that:
-      - _st.restoring is not defined
-      - _st.switching is not defined
-      - (_st.switches | default([]) | length == 0) or _gnosupervisor_n.plain_image_confirmed | bool
-    fail_msg: >-
-      {{ _gnosupervisor_n.data_dir }}/gnosupervisor.state records a switch or a
-      restore in progress, or live switches ({{ _st.switches | default([]) | map(attribute='version', default='?') | list }}).
-      The old release refuses to start past a halt: set IMAGES= in
-      {{ _gnosupervisor_n.dir }}/.env to the release the node runs now, then
-      set plain_image_confirmed: true on this node. Never during a switch or a restore.
-  when:
-    - _gnosupervisor_n.state == 'absent'
-    - _gnosupervisor_override_stat.stat.exists
-    - _gnosupervisor_state_stat.stat.exists
+    - name: Read the supervisor's state file
+      ansible.builtin.slurp:
+        src: "{{ _gnosupervisor_n.data_dir }}/gnosupervisor.state"
+      register: _gnosupervisor_state_file
+      when: _gnosupervisor_rb_stat.results[1].stat.exists
+
+    - name: Refuse a rollback the plain image may not run
+      vars:
+        _st: "{{ _gnosupervisor_state_file.content | b64decode | from_json }}"
+      ansible.builtin.assert:
+        that:
+          - _st.restoring is not defined
+          - _st.switching is not defined
+          - _gnosupervisor_n.plain_image_confirmed | bool
+            or (_st.switches | default([]) | length == 0 and _st.pending is not defined and _st.stopped is not defined)
+        fail_msg: >-
+          {{ _gnosupervisor_n.data_dir }}/gnosupervisor.state records a switch or
+          a restore in progress (always refused), or live switches
+          ({{ _st.switches | default([]) | map(attribute='version', default='?') | list }}),
+          a pending halt or a stop the operator lifts. The plain image may not
+          run there: set IMAGES= in {{ _gnosupervisor_n.dir }}/.env to the
+          release the node must run, then set plain_image_confirmed: true on
+          this node.
+      when: _gnosupervisor_rb_stat.results[1].stat.exists
 
 # =================================================================================
 # Checks before any change (state: present)
@@ -211,8 +236,8 @@
 # Changes, with the snapshot and autoheal timers paused
 # =================================================================================
 # A timer firing during the change could stop, wipe or tar the node while it is
-# recreated. Paused timers are started again at the end, whatever happens,
-# except the autoheal timer when the supervisor now heals its node.
+# recreated. The paused timers are written down first: a run killed before it
+# starts them again leaves the list, and the next run starts them.
 - name: Find the active snapshot and autoheal timers
   ansible.builtin.command:
     argv: [systemctl, is-active, --quiet, "{{ item }}"]
@@ -224,14 +249,34 @@
   failed_when: false
   check_mode: false
 
+- name: Look for timers a killed run left paused
+  ansible.builtin.slurp:
+    src: "{{ _gnosupervisor_paused_file }}"
+  register: _gnosupervisor_paused_old
+  failed_when: false
+
 - name: Set the timers to pause
   ansible.builtin.set_fact:
     _gnosupervisor_paused: >-
-      {{ _gnosupervisor_timers.results | selectattr('rc', 'equalto', 0) | map(attribute='item') | list }}
+      {{ (_gnosupervisor_timers.results | selectattr('rc', 'equalto', 0) | map(attribute='item') | list
+          + ((_gnosupervisor_paused_old.content | default('') | b64decode).split()
+             | select('in', ['gno-autoheal-check.timer', 'gno-snapshot.timer']) | list))
+         | unique }}
     _gnosupervisor_turned_off: false
+    _gnosupervisor_rendered: false
 
 - name: Apply the node
   block:
+    - name: Write down the paused timers
+      ansible.builtin.copy:
+        dest: "{{ _gnosupervisor_paused_file }}"
+        content: "{{ _gnosupervisor_paused | join('\n') }}\n"
+        owner: root
+        group: root
+        mode: "0600"
+      changed_when: false
+      when: _gnosupervisor_paused | length > 0
+
     # Not reported as a change: the timers are started again below.
     - name: Pause the snapshot and autoheal timers
       ansible.builtin.systemd:
@@ -249,6 +294,19 @@
       register: _gnosupervisor_busy
       changed_when: false
       failed_when: _gnosupervisor_busy.rc == 0
+      check_mode: false
+
+    - name: Read the node's container state
+      ansible.builtin.shell:
+        cmd: >-
+          set -o pipefail;
+          id=$(docker compose ps --all --quiet {{ _gnosupervisor_n.service | quote }});
+          if [ -z "$id" ]; then echo absent; else
+          docker inspect --format '{{ '{{' }}.State.Status{{ '}}' }}' "$id"; fi
+        chdir: "{{ _gnosupervisor_n.dir }}"
+        executable: /bin/bash
+      register: _gnosupervisor_before
+      changed_when: false
       check_mode: false
 
     # --- state: present --------------------------------------------------------------
@@ -269,6 +327,7 @@
         owner: root
         group: root
         mode: "0644"
+      register: _gnosupervisor_ledger_result
       when: _gnosupervisor_n.state == 'present'
 
     # Created empty once, never overwritten: the operator fills it by hand.
@@ -301,18 +360,36 @@
         owner: root
         group: root
         mode: "0640"
+      register: _gnosupervisor_override_result
       when: _gnosupervisor_n.state == 'present'
+
+    - name: Note that the override may have changed
+      ansible.builtin.set_fact:
+        _gnosupervisor_rendered: "{{ _gnosupervisor_override_result is changed }}"
+      when: _gnosupervisor_n.state == 'present'
+
+    - name: Check that docker compose accepts the merged files
+      ansible.builtin.command:
+        argv: [docker, compose, config, --quiet]
+        chdir: "{{ _gnosupervisor_n.dir }}"
+      changed_when: false
+      when:
+        - _gnosupervisor_n.state == 'present'
+        - not ansible_check_mode
 
     # --- state: absent ---------------------------------------------------------------
     - name: Remove the compose override
       ansible.builtin.file:
         path: "{{ _gnosupervisor_override }}"
         state: absent
+      register: _gnosupervisor_override_removed
       when: _gnosupervisor_n.state == 'absent'
 
     # --- Both: bring the container in line with the files ----------------------------
-    # Every run: compose recreates a container whose config, image or ledger
-    # label changed, starts a stopped one, and leaves a matching one alone.
+    # compose recreates a container whose config, image or ledger label changed
+    # and leaves a matching one alone. A stopped container is started only when
+    # its files changed: an operator stop (a validator in maintenance, a
+    # prepare-only halt) stays a stop.
     - name: Bring the node's container in line with its compose files
       ansible.builtin.command:
         argv: [docker, compose, up, --detach, --no-deps, "{{ _gnosupervisor_n.service }}"]
@@ -322,36 +399,47 @@
       when:
         - gnosupervisor_recreate | bool
         - not ansible_check_mode
+        - _gnosupervisor_before.stdout | trim in ['running', 'restarting', 'absent']
+          or _gnosupervisor_override_result is changed
+          or _gnosupervisor_ledger_result is changed
+          or _gnosupervisor_override_removed is changed
+
+    # --- The supervisor must really run before anything depends on it ----------------
+    - name: Wait for the supervisor to start gnoland
+      ansible.builtin.shell:
+        cmd: >-
+          set -o pipefail;
+          id=$(docker compose ps --all --quiet {{ _gnosupervisor_n.service | quote }}) && [ -n "$id" ] &&
+          docker inspect --format "$FMT" "$id" &&
+          (docker logs "$id" 2>&1 | grep -c '"msg":"starting gnoland"' || true)
+        chdir: "{{ _gnosupervisor_n.dir }}"
+        executable: /bin/bash
+      environment:
+        FMT: >-
+          {{ '{{' }}.State.Running{{ '}}' }} {{ '{{' }}.RestartCount{{ '}}' }}
+          {{ '{{' }}.Config.Image{{ '}}' }} {{ '{{' }}json .Args{{ '}}' }}
+      register: _gnosupervisor_ready
+      changed_when: false
+      retries: 18
+      delay: 5
+      until: >-
+        _gnosupervisor_ready.rc == 0
+        and _gnosupervisor_ready.stdout_lines | length == 2
+        and _gnosupervisor_ready.stdout_lines[0].startswith('true 0 ' ~ _gnosupervisor_image_ref ~ ' ')
+        and _gnosupervisor_ready.stdout_lines[1] | int > 0
+        and ('"--heal"' in _gnosupervisor_ready.stdout_lines[0]) == (_gnosupervisor_n.heal | bool)
+      when:
+        - _gnosupervisor_n.state == 'present'
+        - not ansible_check_mode
+        - _gnosupervisor_up is changed or _gnosupervisor_timer_off | bool
 
     - name: Remove the ledger copy
       ansible.builtin.file:
         path: "{{ _gnosupervisor_ledger }}"
         state: absent
-      when:
-        - _gnosupervisor_n.state == 'absent'
-        - gnosupervisor_recreate | bool
+      when: _gnosupervisor_n.state == 'absent'
 
     # --- One healer per node: off only once the supervisor heals it ---------------------
-    - name: Check that the container runs the supervisor with heal
-      ansible.builtin.shell:
-        cmd: >-
-          set -o pipefail;
-          id=$(docker compose ps --quiet {{ _gnosupervisor_n.service | quote }}) && [ -n "$id" ] &&
-          docker inspect --format '{{ '{{' }}.State.Running{{ '}}' }} {{ '{{' }}.Config.Image{{ '}}' }} {{ '{{' }}json .Args{{ '}}' }}' "$id"
-        chdir: "{{ _gnosupervisor_n.dir }}"
-        executable: /bin/bash
-      register: _gnosupervisor_running
-      changed_when: false
-      retries: 6
-      delay: 5
-      until: >-
-        _gnosupervisor_running.rc == 0
-        and _gnosupervisor_running.stdout.startswith('true ' ~ _gnosupervisor_image_ref ~ ' ')
-        and '"--heal"' in _gnosupervisor_running.stdout
-      when:
-        - _gnosupervisor_timer_off | bool
-        - not ansible_check_mode
-
     - name: Record that the autoheal timer was on before turning it off
       ansible.builtin.command:
         argv: [systemctl, is-enabled, --quiet, gno-autoheal-check.timer]
@@ -384,6 +472,49 @@
         _gnosupervisor_turned_off: true
       when: _gnosupervisor_timer_off | bool
 
+  # A failure after the override changed: put the previous override back and
+  # recreate the container from it, so the node never runs a half-applied
+  # change beside a restarted autoheal timer.
+  rescue:
+    - name: Put the previous compose override back
+      ansible.builtin.copy:
+        dest: "{{ _gnosupervisor_override }}"
+        content: "{{ _gnosupervisor_override_old.content | b64decode }}"
+        owner: root
+        group: root
+        mode: "0640"
+      when:
+        - _gnosupervisor_rendered | bool
+        - _gnosupervisor_override_stat.stat.exists
+
+    - name: Remove the new compose override (there was none before)
+      ansible.builtin.file:
+        path: "{{ _gnosupervisor_override }}"
+        state: absent
+      when:
+        - _gnosupervisor_rendered | bool
+        - not _gnosupervisor_override_stat.stat.exists
+
+    - name: Recreate the container from the previous files
+      ansible.builtin.command:
+        argv: [docker, compose, up, --detach, --no-deps, "{{ _gnosupervisor_n.service }}"]
+        chdir: "{{ _gnosupervisor_n.dir }}"
+      changed_when: true
+      when:
+        - _gnosupervisor_rendered | bool
+        - gnosupervisor_recreate | bool
+        - not ansible_check_mode
+
+    - name: Stop here
+      ansible.builtin.fail:
+        msg: >-
+          {{ _gnosupervisor_n.dir }} {{ _gnosupervisor_n.service }}:
+          task "{{ ansible_failed_task.name | default('?') }}" failed
+          ({{ ansible_failed_result.msg | default('', true) | truncate(200) }})
+          {{ '(the previous override was put back and the container recreated from it)'
+             if _gnosupervisor_rendered | bool else '(no file was changed)' }}.
+          Check: docker compose logs {{ _gnosupervisor_n.service }}.
+
   always:
     - name: Start the paused timers again
       ansible.builtin.systemd:
@@ -393,32 +524,37 @@
       when: not (item == 'gno-autoheal-check.timer' and _gnosupervisor_turned_off | bool)
       changed_when: false
 
+    - name: Forget the paused timers
+      ansible.builtin.file:
+        path: "{{ _gnosupervisor_paused_file }}"
+        state: absent
+      changed_when: false
+
 # --- Turn the autoheal timer back on, only if this role turned it off --------------
 - name: Turn the Ansible autoheal timer back on
   ansible.builtin.systemd:
     name: gno-autoheal-check.timer
     state: started
     enabled: true
-  when:
-    - _gnosupervisor_timer_back | bool
-    - gnosupervisor_recreate | bool
+  when: _gnosupervisor_timer_back | bool
 
 - name: Remove the timer marker
   ansible.builtin.file:
     path: "{{ _gnosupervisor_marker }}"
     state: absent
-  when:
-    - _gnosupervisor_timer_back | bool
-    - gnosupervisor_recreate | bool
+  when: _gnosupervisor_timer_back | bool
 
 - name: Node applied
   ansible.builtin.debug:
     msg: >-
       {{ _gnosupervisor_n.dir }} {{ _gnosupervisor_n.service }}: state={{ _gnosupervisor_n.state }}
       {{ ('prepare_only=' ~ _gnosupervisor_n.prepare_only ~ ' heal=' ~ _gnosupervisor_n.heal) if _gnosupervisor_n.state == 'present' else '' }};
+      container was {{ _gnosupervisor_before.stdout | default('?') | trim
+      }}{{ ', left stopped' if (_gnosupervisor_up is skipped and gnosupervisor_recreate | bool
+                                and not ansible_check_mode) else '' }};
       autoheal timer heals this node: {{ _gnosupervisor_heals_this }}
       {{ '(off: the supervisor heals it)' if _gnosupervisor_timer_off | bool
-         else ('(turned back on)' if (_gnosupervisor_timer_back | bool and gnosupervisor_recreate | bool) else '(left as it is)') }}.
+         else ('(turned back on)' if _gnosupervisor_timer_back | bool else '(left as it is)') }}.
       {{ '' if gnosupervisor_recreate | bool else
          'Not recreated (gnosupervisor_recreate: false): run docker compose up -d --no-deps '
          ~ _gnosupervisor_n.service ~ ' in ' ~ _gnosupervisor_n.dir ~ ', then the playbook again with recreate on.' }}

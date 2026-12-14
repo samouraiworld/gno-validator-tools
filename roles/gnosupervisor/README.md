@@ -25,21 +25,32 @@ Per host (`gnosupervisor_enabled: true` and `gnosupervisor_nodes`):
    `name@sha256:<digest>`.
 2. Pauses the host's snapshot and autoheal timers while it changes a node,
    refuses to act while a snapshot or an autoheal run is in progress, and
-   starts the paused timers again at the end, even after a failure.
+   starts the paused timers again at the end, even after a failure. The paused
+   timers are written to `/var/lib/gnosupervisor/paused-timers` first, so a run
+   killed halfway leaves them for the next run to start.
 3. For each node with `state: present`:
    - checks the node is deployed and that its `gnoland-data/config/config.toml`
      is one the supervisor runs: pebbledb, `halt_height = 0`,
      `skip_upgrade_height = 0`, RPC on TCP port 26657;
    - downloads the upgrade ledger from a pinned gno commit and checks its sha256;
    - creates `gnosupervisor.env` (mode 0600, empty) if it is missing;
-   - renders the override, then runs `docker compose up -d --no-deps <service>`.
-     Compose recreates the container when the override, the image or the ledger
-     changed (the ledger's sha256 is a label), starts it when it is stopped, and
-     leaves it alone otherwise. An interrupted run is repaired by the next one.
+   - renders the override, checks it with `docker compose config`, then runs
+     `docker compose up -d --no-deps <service>`. Compose recreates the container
+     when the override, the image or the ledger changed (the ledger's sha256 is
+     a label), and leaves it alone otherwise. An interrupted run is repaired by
+     the next one. A stopped container is started only when its files changed:
+     an operator stop (a validator in maintenance, a prepare-only halt) stays a
+     stop.
+   - after a recreate, waits until the supervisor runs and has started gnoland
+     (no restart, `starting gnoland` in its log, `--heal` as asked). If it does
+     not within 90 s, the role puts the previous override back, recreates the
+     container from it, and fails. The autoheal timer is never left off beside
+     a node the supervisor does not heal, nor on beside one it heals.
 4. For each node with `state: absent`: removes the override, recreates the
    container with its plain image, then removes the ledger copy. It refuses
-   when the supervisor's state file records a live switch, unless the node
-   has `plain_image_confirmed: true` (see "Rollback").
+   during a switch or a restore, and, unless the node has
+   `plain_image_confirmed: true`, when the supervisor's state file records a
+   live switch, a pending halt or a stop the operator lifts (see "Rollback").
 
 The container runs as root, like the plain gnoland containers, so the root-based
 snapshot, restore and autoheal scripts keep working. It has no capabilities, a
@@ -76,7 +87,7 @@ names (on a sentry host: the sentry, never the snapshotter).
   compares the two as strings.
 
 With `gnosupervisor_recreate: false`, the role only stages the files, leaves the
-timer as it is, and refuses `heal: true`.
+timer as it is, and refuses `heal: true` and `state: absent`.
 
 ## Variables
 
@@ -99,7 +110,7 @@ Keys of a `gnosupervisor_nodes` entry:
 | --- | --- | --- |
 | `service` | required | compose service name (`sentry`, `validator`, `snapshotter`) |
 | `dir` | required | the node's deploy dir (holds its `docker-compose.yml`); one node per dir |
-| `role` | required | `sentry`, `snapshotter` or `validator` |
+| `role` | required | `sentry`, `snapshotter` or `validator`; `validator` exactly for the `validator` service |
 | `state` | `present` | `absent`: back to the plain setup |
 | `data_dir` | `<dir>/gnoland-data` | in `compose/validator-sentry-tmkms/`: `<dir>/sentry/gnoland-data` or `<dir>/validator/gnoland-data` |
 | `prepare_only` | `true` | at a halt, prepare and stop; the operator switches; `false` on the autoheal timer's node needs `heal: true` |
@@ -107,11 +118,11 @@ Keys of a `gnosupervisor_nodes` entry:
 | `trusted_peers` | `""` | peer IDs whose heights count for heal |
 | `node_name` | `<host>-<service>` | the node's name in alerts |
 | `metrics_bind` | `""` | `127.0.0.1:<port>` to publish Prometheus metrics (localhost only: docker ports bypass ufw) |
-| `stuck_after`, `max_restarts_per_hour` | `10m`, `3` | heal settings |
+| `stuck_after`, `max_restarts_per_hour` | `10m`, `3` | heal settings (at least `1m` and `1`) |
 | `missed_blocks_alert`, `downtime_alert_after` | `20`, `5m` | validator alerts |
 | `allow_validator` | `false` | must be `true` for `role: validator` |
 | `extra_args` | `[]` | more `gnosupervisor run` flags |
-| `plain_image_confirmed` | `false` | `state: absent` after a live switch: `.env` `IMAGES=` runs the switched release |
+| `plain_image_confirmed` | `false` | `state: absent` after a live switch, with a pending halt or an operator stop: `.env` `IMAGES=` is the release the node must run |
 
 The webhook URL for alerts is never set in the repository. Fill
 `GNOSUPERVISOR_WEBHOOK_URL=` in `<dir>/gnosupervisor.env` on the host (mode 0600).
@@ -184,16 +195,20 @@ supervisor's state file in `gnoland-data` stay on the host. The plain node
 ignores them.
 
 After a live switch, the node runs a newer release than the one in `.env`, and
-the old release refuses to start past the halt. The role then refuses the
-rollback: set `IMAGES=` to the release the node runs now (`gnosupervisor
-status`, or the `switch-done` alert), then set `plain_image_confirmed: true` on
-the node. The role always refuses during a switch or a restore.
+the old release refuses to start past the halt. With a pending halt or a stop
+at a halt, the plain node goes back to the manual upgrade. The role then
+refuses the rollback: set `IMAGES=` to the release the node must run
+(`gnosupervisor status`, or the `switch-done` alert), then set
+`plain_image_confirmed: true` on the node. The role always refuses during a
+switch or a restore.
 
 ## Limits
 
 - While the override is in place, the plain entrypoint does not run. Changes to
   `.env` (peers, moniker) do not reach `config.toml`. Edit
   `gnoland-data/config/config.toml`, or roll back, change, and apply again.
+  A changed `.env` still changes the compose config: the next run recreates
+  (restarts) the supervised container.
 - No supervisor image is published, so the role builds one on the host. The
   build takes a few minutes and needs network access to GitHub and the image
   registries.
