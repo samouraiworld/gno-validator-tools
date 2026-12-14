@@ -28,12 +28,16 @@
       - _gnosupervisor_n.role != 'validator' or _gnosupervisor_n.allow_validator | bool
       - _gnosupervisor_n.prepare_only | type_debug == 'bool'
       - _gnosupervisor_n.heal | type_debug == 'bool'
+      - _gnosupervisor_n.snapshot_restore | type_debug == 'bool'
+      # The supervisor restores a sentry only, and only as part of heal.
+      - not _gnosupervisor_n.snapshot_restore or (_gnosupervisor_n.heal and _gnosupervisor_n.role == 'sentry')
+      - _gnosupervisor_n.snapshot_source is match('^(https://[A-Za-z0-9._~:/?#@!$&()*+,;=%-]+|(/[A-Za-z0-9_][A-Za-z0-9._-]*)+)?$')
       # Heal and rollback act on the running container: they need the recreate.
       - gnosupervisor_recreate | bool or not (_gnosupervisor_n.heal or _gnosupervisor_n.state == 'absent')
       - _gnosupervisor_n.extra_args | type_debug == 'list'
       # Heal settings go through their keys: the role must know when it heals.
       - _gnosupervisor_n.extra_args | map('string')
-          | select('match', '^--?(heal|stuck-after|max-restarts-per-hour|trusted-peers|prepare-only)')
+          | select('match', '^--?(heal|stuck-after|max-restarts-per-hour|trusted-peers|prepare-only|snapshot-restore|snapshot-source)')
           | list | length == 0
       - _gnosupervisor_n.node_name is match('^[A-Za-z0-9._-]+$')
       - _gnosupervisor_n.trusted_peers is match('^[A-Za-z0-9,]*$')
@@ -49,8 +53,10 @@
       absolute dir without trailing slash, role sentry|snapshotter|validator
       (validator exactly for the validator service, with allow_validator: true;
       validator last, see roles/gnosupervisor/README.md), state present|absent,
-      boolean prepare_only/heal (heal and absent need gnosupervisor_recreate:
-      true), metrics_bind as 127.0.0.1:<port>, stuck_after of 1m or more,
+      boolean prepare_only/heal/snapshot_restore (heal and absent need
+      gnosupervisor_recreate: true; snapshot_restore only on a sentry with
+      heal), snapshot_source as an https:// URL or an absolute dir, no heal
+      setting in extra_args, metrics_bind as 127.0.0.1:<port>, stuck_after of 1m or more,
       counts of 1 or more, and well-formed node_name and trusted_peers.
 
 - name: Set the node's file paths
@@ -178,32 +184,36 @@
       {{ _gnosupervisor_ah_real is not skipped
          and _gnosupervisor_ah_real.stdout_lines | length == 2
          and _gnosupervisor_ah_real.stdout_lines[0] == _gnosupervisor_ah_real.stdout_lines[1] }}
-    _heals_this: "{{ _unit_here | bool and ('SERVICE=\"' ~ _gnosupervisor_n.service ~ '\"') in _script }}"
     _marker_is_ours: >-
       {{ _gnosupervisor_ah_stat.results[2].stat.exists
-         and (_gnosupervisor_marker_content.content | default('') | b64decode | trim) == (_gnosupervisor_n.dir ~ ' ' ~ _gnosupervisor_n.service) }}
+         and ((_gnosupervisor_marker_content.content | default('') | b64decode).splitlines() | first | default('') | trim)
+             == (_gnosupervisor_n.dir ~ ' ' ~ _gnosupervisor_n.service) }}
+    # Units parked by this role (marker there, unit gone from /etc): the
+    # marker names the node they heal.
+    _parked: "{{ _gnosupervisor_ah_stat.results[2].stat.exists and not _gnosupervisor_ah_stat.results[0].stat.exists }}"
+    _heals_this: >-
+      {{ (_parked | bool and _marker_is_ours | bool)
+         or (_unit_here | bool and ('SERVICE="' ~ _gnosupervisor_n.service ~ '"') in _script) }}
     _supervisor_heals: "{{ _gnosupervisor_n.state == 'present' and _gnosupervisor_n.heal }}"
   ansible.builtin.set_fact:
     _gnosupervisor_heals_this: "{{ _heals_this | bool }}"
     _gnosupervisor_dir_matches: >-
-      {{ ('DEPLOY_DIR="' ~ _gnosupervisor_n.dir ~ '"') in _script
+      {{ _parked | bool or ('DEPLOY_DIR="' ~ _gnosupervisor_n.dir ~ '"') in _script
          and ('path=' ~ _gnosupervisor_n.dir ~ '/check-stuck.sh ') in (_gnosupervisor_ah_exec.stdout | default('')) }}
     _gnosupervisor_timer_off: "{{ _heals_this | bool and _supervisor_heals | bool }}"
     _gnosupervisor_timer_back: "{{ _heals_this | bool and _marker_is_ours | bool and not _supervisor_heals | bool }}"
 
-# Two setups need safeguards outside this role first: autoheal refusing to act
-# on a node the supervisor heals, and one lock shared with the snapshot and
-# autoheal scripts (README.md "Not supported yet").
-- name: Refuse the setups that are not supported yet
+# A validator needs one lock shared with the snapshot, autoheal and restore
+# scripts first (README.md "Not supported yet").
+- name: Refuse a validator (not supported yet)
   ansible.builtin.assert:
     that:
       - gnosupervisor_allow_unguarded | bool
         or _gnosupervisor_n.state == 'absent'
-        or (_gnosupervisor_n.role != 'validator' and not _gnosupervisor_timer_off | bool)
+        or _gnosupervisor_n.role != 'validator'
     fail_msg: >-
-      {{ _gnosupervisor_n.dir }} {{ _gnosupervisor_n.service }}: a validator,
-      and heal on the node the Ansible autoheal timer heals, are not supported
-      yet (see roles/gnosupervisor/README.md "Not supported yet").
+      {{ _gnosupervisor_n.dir }} {{ _gnosupervisor_n.service }}: a validator is
+      not supported yet (see roles/gnosupervisor/README.md "Not supported yet").
 
 # Turning the timer back on needs a container recreated without --heal.
 - name: Refuse turning the autoheal timer back on without the recreate
@@ -342,6 +352,32 @@
           {{ _gnosupervisor_n.data_dir }}/config/config.toml must use db_backend = "pebbledb",
           have halt_height = 0 and skip_upgrade_height = 0, and serve RPC on
           TCP port 26657 (the supervisor reads heights and halt params there).
+
+    # A recreate stops the supervisor: never in the middle of a switch or a
+    # restore. Rechecked by nothing later: run during a quiet time.
+    - name: Look for the supervisor's state file
+      ansible.builtin.stat:
+        path: "{{ _gnosupervisor_n.data_dir }}/gnosupervisor.state"
+      register: _gnosupervisor_live_state_stat
+
+    - name: Read the supervisor's state file
+      ansible.builtin.slurp:
+        src: "{{ _gnosupervisor_n.data_dir }}/gnosupervisor.state"
+      register: _gnosupervisor_live_state
+      when: _gnosupervisor_live_state_stat.stat.exists
+
+    - name: Refuse a change during a switch or a restore
+      vars:
+        _st: "{{ _gnosupervisor_live_state.content | b64decode | from_json }}"
+      ansible.builtin.assert:
+        that:
+          - _st.restoring is not defined
+          - _st.switching is not defined
+        fail_msg: >-
+          {{ _gnosupervisor_n.data_dir }}/gnosupervisor.state records a switch
+          or a restore in progress: run again once it is over
+          (gnosupervisor status).
+      when: _gnosupervisor_live_state_stat.stat.exists
 
 # =================================================================================
 # Changes, with the snapshot and autoheal timers paused
@@ -638,32 +674,20 @@
         state: absent
       when: _gnosupervisor_n.state == 'absent'
 
-    # --- One healer per node: off only once the supervisor heals it ---------------------
-    - name: Record that the autoheal timer was on before turning it off
-      ansible.builtin.command:
-        argv: [systemctl, is-enabled, --quiet, gno-autoheal-check.timer]
-      register: _gnosupervisor_timer_enabled
-      changed_when: false
-      failed_when: false
-      check_mode: false
-      when: _gnosupervisor_timer_off | bool
-
-    - name: Write the timer marker (the role turns the timer back on later)
-      ansible.builtin.copy:
-        dest: "{{ _gnosupervisor_marker }}"
-        content: "{{ _gnosupervisor_n.dir }} {{ _gnosupervisor_n.service }}\n"
-        owner: root
-        group: root
-        mode: "0600"
-      when:
-        - _gnosupervisor_timer_off | bool
-        - _gnosupervisor_timer_enabled.rc == 0
-
-    - name: Turn off the Ansible autoheal timer (the supervisor heals this node)
-      ansible.builtin.systemd:
-        name: gno-autoheal-check.timer
-        state: stopped
-        enabled: false
+    # --- One healer per node: autoheal retired only once the supervisor heals it -------
+    # The units leave /etc/systemd/system: neither a hand `systemctl start` nor
+    # an `enable` can run autoheal beside the supervisor. Only a new run of
+    # roles/autoheal installs them again (then run this role again).
+    - name: Retire the Ansible autoheal units (the supervisor heals this node)
+      ansible.builtin.shell:
+        cmd: "{{ _gnosupervisor_park_cmd }}"
+        executable: /bin/bash
+      environment:
+        PARK: "{{ _gnosupervisor_park_dir }}"
+        MARKER: "{{ _gnosupervisor_marker }}"
+        NODE: "{{ _gnosupervisor_n.dir }} {{ _gnosupervisor_n.service }}"
+      register: _gnosupervisor_parked
+      changed_when: "'moved=1' in _gnosupervisor_parked.stdout"
       when: _gnosupervisor_timer_off | bool
 
     - name: Note that the autoheal timer stays off
@@ -673,17 +697,14 @@
 
     # --- Back on, only if this role turned it off; inside the block: a failure
     # puts the supervisor's heal back, so the node always keeps one healer.
-    - name: Turn the Ansible autoheal timer back on
-      ansible.builtin.systemd:
-        name: gno-autoheal-check.timer
-        state: started
-        enabled: true
-      when: _gnosupervisor_timer_back | bool
-
-    - name: Remove the timer marker
-      ansible.builtin.file:
-        path: "{{ _gnosupervisor_marker }}"
-        state: absent
+    - name: Put the Ansible autoheal units back (enabled if they were)
+      ansible.builtin.shell:
+        cmd: "{{ _gnosupervisor_unpark_cmd }}"
+        executable: /bin/bash
+      environment:
+        PARK: "{{ _gnosupervisor_park_dir }}"
+        MARKER: "{{ _gnosupervisor_marker }}"
+      changed_when: true
       when: _gnosupervisor_timer_back | bool
 
   # A failure after a change (state present or absent): put the override and
@@ -763,22 +784,20 @@
              and _gnosupervisor_override_stat.stat.exists
              and (_gnosupervisor_override_old.content | b64decode) is search('(?m)^\s*- --heal\s*$') }}
 
-    - name: Turn the autoheal timer off again (the supervisor heals this node again)
-      ansible.builtin.command:
-        argv: [systemctl, disable, --now, gno-autoheal-check.timer]
+    - name: Retire the autoheal units again (the supervisor heals this node again)
+      ansible.builtin.shell:
+        cmd: "{{ _gnosupervisor_park_cmd }}"
+        executable: /bin/bash
+      environment:
+        PARK: "{{ _gnosupervisor_park_dir }}"
+        MARKER: "{{ _gnosupervisor_marker }}"
+        NODE: "{{ _gnosupervisor_n.dir }} {{ _gnosupervisor_n.service }}"
       register: _gnosupervisor_rescue_timer
       changed_when: true
       failed_when: false
-      when: _gnosupervisor_old_heals | bool
-
-    - name: Write the timer marker again
-      ansible.builtin.copy:
-        dest: "{{ _gnosupervisor_marker }}"
-        content: "{{ _gnosupervisor_n.dir }} {{ _gnosupervisor_n.service }}\n"
-        owner: root
-        group: root
-        mode: "0600"
-      when: _gnosupervisor_old_heals | bool
+      when:
+        - _gnosupervisor_old_heals | bool
+        - not ansible_check_mode
 
     - name: Keep the autoheal timer off
       ansible.builtin.set_fact:
@@ -796,9 +815,9 @@
                  else '; the container was not touched)'))
              if (_gnosupervisor_rendered | bool or _gnosupervisor_removed | bool or _gnosupervisor_ledger_touched | bool)
              else '(no file was changed)' }}{{
-             (' The autoheal timer is off (the previous override heals).'
+             (' The autoheal units are retired (the previous override heals).'
               if _gnosupervisor_rescue_timer.rc | default(1) == 0
-              else ' WARNING: the autoheal timer could not be turned off: check'
+              else ' WARNING: the autoheal units could not be retired: check'
                    ~ ' systemctl status gno-autoheal-check.timer (two healers).')
              if _gnosupervisor_old_heals | bool else '' }}
           Check: docker compose logs {{ _gnosupervisor_n.service }}.
@@ -827,8 +846,8 @@
       }}{{ ', left stopped' if (not _gnosupervisor_was_running | bool and gnosupervisor_recreate | bool
                                 and not ansible_check_mode) else '' }};
       autoheal timer heals this node: {{ _gnosupervisor_heals_this }}
-      {{ '(off: the supervisor heals it)' if _gnosupervisor_timer_off | bool
-         else ('(turned back on)' if _gnosupervisor_timer_back | bool else '(left as it is)') }}.
+      {{ '(retired: the supervisor heals it)' if _gnosupervisor_timer_off | bool
+         else ('(units put back)' if _gnosupervisor_timer_back | bool else '(left as it is)') }}.
       {{ '' if gnosupervisor_recreate | bool else
          'Not recreated (gnosupervisor_recreate: false): run docker compose up -d --no-deps '
          ~ _gnosupervisor_n.service ~ ' in ' ~ _gnosupervisor_n.dir ~ ', then the playbook again with recreate on.' }}

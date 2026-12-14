@@ -40,6 +40,12 @@ services:
 {% if n.trusted_peers | length > 0 %}
       - {{ ('--trusted-peers=' ~ n.trusted_peers) | to_json }}
 {% endif %}
+{% if n.snapshot_restore | bool %}
+      - --snapshot-restore
+{% if n.snapshot_source | length > 0 %}
+      - {{ ('--snapshot-source=' ~ n.snapshot_source) | to_json }}
+{% endif %}
+{% endif %}
 {% endif %}
 {% if n.role == 'validator' %}
       - {{ ('--missed-blocks-alert=' ~ n.missed_blocks_alert) | to_json }}

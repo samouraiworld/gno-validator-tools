@@ -2,3 +2,55 @@
 # First line of every override this role writes: the role only ever replaces
 # or removes an override that carries it.
 gnosupervisor_override_marker: "Rendered by roles/gnosupervisor (gno-validator-tools). Do not edit by hand."
+
+# Where the role parks the Ansible autoheal units of a node the supervisor
+# heals: out of /etc/systemd/system, nothing can start them by mistake.
+_gnosupervisor_park_dir: "{{ gnosupervisor_state_dir }}/autoheal-units"
+
+# Parks the autoheal units. The marker records the node (line 1) and whether
+# the timer was enabled before the role first parked it (line 2), kept across
+# reruns. Env: PARK, MARKER, NODE.
+_gnosupervisor_park_cmd: |
+  set -euo pipefail
+  if [ -f "$MARKER" ] && [ "$(sed -n 1p "$MARKER")" = "$NODE" ]; then
+    state=$(sed -n 2p "$MARKER"); state=${state:-enabled}
+  elif systemctl is-enabled --quiet gno-autoheal-check.timer 2>/dev/null; then
+    state=enabled
+  else
+    state=disabled
+  fi
+  systemctl disable --now gno-autoheal-check.timer >/dev/null 2>&1 \
+    || systemctl stop gno-autoheal-check.timer >/dev/null 2>&1 || true
+  install -d -m 0700 "$PARK"
+  moved=0
+  for u in gno-autoheal-check.timer gno-autoheal-check.service; do
+    if [ -e "/etc/systemd/system/$u" ]; then
+      mv -f "/etc/systemd/system/$u" "$PARK/$u"; moved=1
+    fi
+  done
+  systemctl daemon-reload
+  printf '%s\n%s\n' "$NODE" "$state" > "$MARKER.tmp"
+  chmod 0600 "$MARKER.tmp"
+  mv -f "$MARKER.tmp" "$MARKER"
+  if systemctl is-active --quiet gno-autoheal-check.timer; then
+    echo "gno-autoheal-check.timer still active" >&2; exit 1
+  fi
+  echo "moved=$moved"
+
+# Puts the parked units back and enables the timer if it was enabled before.
+# A unit reinstalled in /etc meanwhile (roles/autoheal) wins over the parked
+# copy. Env: PARK, MARKER.
+_gnosupervisor_unpark_cmd: |
+  set -euo pipefail
+  state=$(sed -n 2p "$MARKER" 2>/dev/null || true); state=${state:-enabled}
+  for u in gno-autoheal-check.timer gno-autoheal-check.service; do
+    if [ -e "$PARK/$u" ]; then
+      if [ -e "/etc/systemd/system/$u" ]; then rm -f "$PARK/$u"
+      else mv -f "$PARK/$u" "/etc/systemd/system/$u"; fi
+    fi
+  done
+  systemctl daemon-reload
+  if [ "$state" = enabled ] && [ -e /etc/systemd/system/gno-autoheal-check.timer ]; then
+    systemctl enable --now gno-autoheal-check.timer
+  fi
+  rm -f "$MARKER"

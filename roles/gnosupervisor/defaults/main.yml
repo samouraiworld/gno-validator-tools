@@ -49,9 +49,8 @@ gnosupervisor_state_dir: "/var/lib/gnosupervisor"
 # timer is left as it is, see README.md).
 gnosupervisor_recreate: true
 
-# Not yet for production. Lifts the refusal of the two setups that need
-# safeguards outside this role (see README.md "Not supported yet"): a
-# validator, and heal on the node the Ansible autoheal timer heals. Only for
+# Not yet for production. Lifts the refusal of a validator, which needs
+# safeguards outside this role (see README.md "Not supported yet"). Only for
 # tests on a throwaway host.
 gnosupervisor_allow_unguarded: false
 
@@ -84,8 +83,13 @@ gnosupervisor_gnoland_args:
 #                  the operator switches (gnosupervisor switch). false on the node
 #                  the Ansible autoheal timer heals needs heal: true (that timer
 #                  would restore a node waiting at a halt for 2/3 to switch)
-#   heal           true: the supervisor restarts the node when stuck; turns off
-#                  this host's Ansible autoheal timer if that timer heals this node
+#   heal           true: the supervisor restarts the node when stuck; retires
+#                  this host's Ansible autoheal units if they heal this node
+#   snapshot_restore  sentry with heal only: when a restart does not unstick
+#                  the node, restore a snapshot (gno-node-supervisor
+#                  docs/restore.md). With heal, replaces both parts of autoheal.
+#   snapshot_source  https:// URL or absolute dir of the snapshots (empty: the
+#                  supervisor's default, https://snapshots.gno.land)
 #   trusted_peers  comma-separated peer IDs whose heights count for heal
 #   node_name      the node's name in alerts
 #   metrics_bind   127.0.0.1:<port> to publish Prometheus metrics on the host
@@ -103,6 +107,8 @@ gnosupervisor_node_defaults:
   data_dir: ""
   prepare_only: true
   heal: false
+  snapshot_restore: false
+  snapshot_source: ""
   trusted_peers: ""
   node_name: ""
   metrics_bind: ""
