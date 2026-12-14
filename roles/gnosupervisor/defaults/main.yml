@@ -49,6 +49,12 @@ gnosupervisor_state_dir: "/var/lib/gnosupervisor"
 # timer is left as it is, see README.md).
 gnosupervisor_recreate: true
 
+# Not yet for production. Lifts the refusal of the two setups that need
+# safeguards outside this role (see README.md "Not supported yet"): a
+# validator, and heal on the node the Ansible autoheal timer heals. Only for
+# tests on a throwaway host.
+gnosupervisor_allow_unguarded: false
+
 # Seconds to wait, after a recreate, for the supervisor to run and start
 # gnoland. A first start may download and verify a release: allow for it.
 gnosupervisor_ready_timeout: 300

@@ -191,6 +191,20 @@
     _gnosupervisor_timer_off: "{{ _heals_this | bool and _supervisor_heals | bool }}"
     _gnosupervisor_timer_back: "{{ _heals_this | bool and _marker_is_ours | bool and not _supervisor_heals | bool }}"
 
+# Two setups need safeguards outside this role first: autoheal refusing to act
+# on a node the supervisor heals, and one lock shared with the snapshot and
+# autoheal scripts (README.md "Not supported yet").
+- name: Refuse the setups that are not supported yet
+  ansible.builtin.assert:
+    that:
+      - gnosupervisor_allow_unguarded | bool
+        or _gnosupervisor_n.state == 'absent'
+        or (_gnosupervisor_n.role != 'validator' and not _gnosupervisor_timer_off | bool)
+    fail_msg: >-
+      {{ _gnosupervisor_n.dir }} {{ _gnosupervisor_n.service }}: a validator,
+      and heal on the node the Ansible autoheal timer heals, are not supported
+      yet (see roles/gnosupervisor/README.md "Not supported yet").
+
 # Turning the timer back on needs a container recreated without --heal.
 - name: Refuse turning the autoheal timer back on without the recreate
   ansible.builtin.assert:
@@ -246,6 +260,18 @@
         fail_msg: >-
           {{ _gnosupervisor_n.data_dir }} not found: set data_dir for this node
           (e.g. <dir>/validator/gnoland-data in compose/validator-sentry-tmkms).
+
+    # The supervisor writes its state file when it starts: none means the
+    # role cannot tell what the node ran.
+    - name: Refuse a rollback without the supervisor's state file
+      ansible.builtin.assert:
+        that:
+          - _gnosupervisor_rb_stat.results[1].stat.exists or _gnosupervisor_n.plain_image_confirmed | bool
+        fail_msg: >-
+          {{ _gnosupervisor_n.data_dir }}/gnosupervisor.state not found: the
+          role cannot tell which release the node ran. Set IMAGES= in
+          {{ _gnosupervisor_n.dir }}/.env to the release the node must run,
+          then set plain_image_confirmed: true on this node.
 
     - name: Read the supervisor's state file
       ansible.builtin.slurp:
