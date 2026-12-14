@@ -88,8 +88,8 @@ gnosupervisor_gnoland_args:
 #   snapshot_restore  sentry with heal only: when a restart does not unstick
 #                  the node, restore a snapshot (gno-node-supervisor
 #                  docs/restore.md). With heal, replaces both parts of autoheal.
-#   snapshot_source  https:// URL or absolute dir of the snapshots (empty: the
-#                  supervisor's default, https://snapshots.gno.land)
+#   snapshot_source  https:// URL of the snapshots: host, port and path only
+#                  (empty: the supervisor's default, https://snapshots.gno.land)
 #   trusted_peers  comma-separated peer IDs whose heights count for heal
 #   node_name      the node's name in alerts
 #   metrics_bind   127.0.0.1:<port> to publish Prometheus metrics on the host

@@ -40,7 +40,9 @@ Per host (`gnosupervisor_enabled: true` and `gnosupervisor_nodes`):
    - renders the override, checks it with `docker compose config`, then runs
      `docker compose up -d --no-deps <service>`. Compose recreates the container
      when the override, the image or the ledger changed (the ledger's sha256 is
-     a label), and leaves it alone otherwise. The role never starts a stopped
+     a label), and leaves it alone otherwise. Just before, it refuses when the
+     supervisor's state file records a switch or a restore in progress (a
+     recreate would stop it halfway). The role never starts a stopped
      container, or one removed by `docker compose down`: when its files
      changed it is recreated with `--no-start` and stays stopped (an operator
      stop: a validator in maintenance, a prepare-only halt, a key move). Start
@@ -55,8 +57,6 @@ Per host (`gnosupervisor_enabled: true` and `gnosupervisor_nodes`):
      crash loop fails; a Docker restart or a log rotation does not). The
      Ansible autoheal units are never left retired beside a node the
      supervisor does not heal, nor in place beside one it heals.
-   - refuses a change while the supervisor's state file records a switch or
-     a restore in progress: a recreate would stop it halfway;
    - on any failure after a change, puts the previous override back, and the
      previous ledger if the previous override was made for it (a copy that
      failed the pin stays replaced). It brings the container back to them if
@@ -96,14 +96,16 @@ its current file (run `systemctl daemon-reload`), or if its `ExecStart` does
 not run `<dir>/check-stuck.sh` directly: it cannot tell then which node the
 timer heals.
 
-- When a node with `heal: true` is that node, the role retires the units once
-  the container runs the supervisor with `--heal`: it stops and disables the
-  timer, then moves both unit files out of `/etc/systemd/system` to
+- When a node with `heal: true` is that node, the role retires the units
+  before it changes the container (the timers are paused during the run
+  anyway): it writes the marker `/var/lib/gnosupervisor/autoheal-timer-off`
+  (the node, and whether the timer was enabled), stops and disables the timer,
+  then moves both unit files out of `/etc/systemd/system` to
   `/var/lib/gnosupervisor/autoheal-units/`. Neither a hand `systemctl start`
-  nor an `enable` can then run autoheal beside the supervisor. The marker
-  `/var/lib/gnosupervisor/autoheal-timer-off` records the node and whether the
-  timer was enabled before. If the container does not run with `--heal`, the
-  run fails and the units stay in place.
+  nor an `enable` can then run autoheal beside the supervisor. If the
+  container does not end up running the supervisor with `--heal`, the run
+  fails, and the units go back unless the previous override heals. A run
+  killed halfway leaves the marker: the next run finishes the job.
 - When heal is turned off again, or the node goes back to `state: absent`, the
   role moves the units back and enables the timer only if it was enabled
   before. A unit that roles/autoheal installed again meanwhile wins over the
@@ -156,7 +158,7 @@ Keys of a `gnosupervisor_nodes` entry:
 | `prepare_only` | `true` | at a halt, prepare and stop; the operator switches; `false` on the autoheal timer's node needs `heal: true` |
 | `heal` | `false` | the supervisor restarts the node when it is stuck; retires the autoheal units if they heal this node |
 | `snapshot_restore` | `false` | sentry with `heal: true` only: restore a snapshot when a restart does not unstick the node |
-| `snapshot_source` | `""` | `https://` URL or absolute dir of the snapshots; empty: the supervisor's default, `https://snapshots.gno.land` |
+| `snapshot_source` | `""` | `https://` URL of the snapshots (host, port, path); empty: the supervisor's default, `https://snapshots.gno.land` |
 | `trusted_peers` | `""` | peer IDs whose heights count for heal |
 | `node_name` | `<host>-<service>` | the node's name in alerts |
 | `metrics_bind` | `""` | `127.0.0.1:<port>` to publish Prometheus metrics (localhost only: docker ports bypass ufw) |
@@ -277,6 +279,10 @@ switch or a restore.
   (`docker compose up -d --no-deps <service>`), then run again. Check the
   autoheal units with `systemctl is-enabled gno-autoheal-check.timer` and
   `ls /var/lib/gnosupervisor/autoheal-units/`.
+- The state file is read just before the recreate, not under a lock: a switch
+  or a restore that starts in the seconds left is not caught. A restore resumes
+  after a restart (gno-node-supervisor `docs/restore.md`); still, run the role
+  outside a halt window.
 - The readiness check shows the supervisor started gnoland. It does not check
   the RPC, the height or the signer: watch the node's metrics and alerts after
   each step.
