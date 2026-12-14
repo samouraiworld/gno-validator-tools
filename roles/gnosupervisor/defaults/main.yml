@@ -44,7 +44,7 @@ gnosupervisor_state_dir: "/var/lib/gnosupervisor"
 
 # Run `docker compose up -d --no-deps <service>` for every node (compose only
 # recreates a container whose config, image or ledger changed; a stopped or
-# removed container is brought up only when its files changed). false: stage
+# removed container is never started, only recreated stopped). false: stage
 # only, the operator recreates it; heal cannot be turned on then (the autoheal
 # timer is left as it is, see README.md).
 gnosupervisor_recreate: true
