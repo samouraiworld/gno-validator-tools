@@ -33,9 +33,12 @@ _gnosupervisor_park_cmd: |
     fi
   done
   systemctl daemon-reload
-  if systemctl is-active --quiet gno-autoheal-check.timer; then
-    echo "gno-autoheal-check.timer still active" >&2; exit 1
-  fi
+  for u in gno-autoheal-check.timer gno-autoheal-check.service; do
+    st=$(systemctl show --property=ActiveState --value "$u" 2>/dev/null || true)
+    case "$st" in active|activating|deactivating|reloading)
+      echo "$u still $st" >&2; exit 1;;
+    esac
+  done
   echo "moved=$moved"
 
 # Puts the parked units back and enables the timer if it was enabled before.

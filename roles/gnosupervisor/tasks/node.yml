@@ -793,6 +793,21 @@
         - _gnosupervisor_ledger_touched | bool
         - not _gnosupervisor_ledger_stat.stat.exists
 
+    # The new supervisor may have started a switch or a restore since the
+    # check before the recreate: then the container is left as it is.
+    - name: Look for a switch or a restore in progress
+      ansible.builtin.shell:
+        cmd: >-
+          set -o pipefail;
+          f={{ (_gnosupervisor_n.data_dir ~ '/gnosupervisor.state') | quote }};
+          if [ -f "$f" ] && [ ! -L "$f" ] && grep -Eq '"(restoring|switching)"[[:space:]]*:' "$f";
+          then echo busy; fi
+        executable: /bin/bash
+      register: _gnosupervisor_rescue_busy
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
     # Only a container this run may have touched. The main step never starts a
     # stopped one, so --no-start keeps it stopped here too.
     - name: Bring the container back to the previous files
@@ -810,19 +825,35 @@
         - _gnosupervisor_up_tried | bool or _gnosupervisor_was_running | bool
         - gnosupervisor_recreate | bool
         - not ansible_check_mode
+        - _gnosupervisor_rescue_busy.stdout | default('') | trim != 'busy'
 
-    # The node now runs its previous override. If that one heals and the timer
-    # heals this node, the units stay (or go) retired, and the always block
-    # does not start the timer again. Otherwise, or if the container could not
-    # be brought back, the units go back. Reported, not fatal: the message
-    # below says when that did not work.
-    - name: Work out whether the previous override heals this node
+    # What the container really runs now decides, not the override file: if it
+    # runs the supervisor with --heal and the timer heals this node, the units
+    # stay (or go) retired, and the always block does not start the timer
+    # again. Otherwise (stopped, crash loop, no --heal, gone) the units go
+    # back. Reported, not fatal: the message below says when that did not work.
+    - name: Read what the container runs now
+      ansible.builtin.shell:
+        cmd: >-
+          id=$(docker compose ps --all --quiet {{ _gnosupervisor_n.service | quote }}) && [ -n "$id" ] &&
+          docker inspect --format "$FMT" "$id"
+        chdir: "{{ _gnosupervisor_n.dir }}"
+        executable: /bin/bash
+      environment:
+        FMT: "{{ '{{' }}.State.Status{{ '}}' }} {{ '{{' }}json .Args{{ '}}' }}"
+      register: _gnosupervisor_rescue_now
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: _gnosupervisor_heals_this | bool
+
+    - name: Work out whether the container heals this node
       ansible.builtin.set_fact:
         _gnosupervisor_old_heals: >-
           {{ _gnosupervisor_heals_this | bool
-             and _gnosupervisor_override_stat.stat.exists
-             and (_gnosupervisor_override_old.content | b64decode) is search('(?m)^\s*- --heal\s*$')
-             and (_gnosupervisor_rescue_up is skipped or _gnosupervisor_rescue_up.rc | default(1) == 0) }}
+             and _gnosupervisor_rescue_now.rc | default(1) == 0
+             and (_gnosupervisor_rescue_now.stdout | default('')).startswith('running ')
+             and '"--heal"' in _gnosupervisor_rescue_now.stdout | default('') }}
 
     - name: Retire the autoheal units again (the supervisor heals this node again)
       ansible.builtin.shell:
@@ -870,16 +901,18 @@
           ({{ ansible_failed_result.msg | default('', true) | truncate(200) }})
           {{ ('(the previous files were put back'
               ~ (' and the container brought back to them)' if _gnosupervisor_rescue_up is not skipped
-                 else '; the container was not touched)'))
+                 else ('; the container was left as it is: a switch or a restore runs; run again once it is over)'
+                       if _gnosupervisor_rescue_busy.stdout | default('') | trim == 'busy'
+                       else '; the container was not touched)')))
              if (_gnosupervisor_rendered | bool or _gnosupervisor_removed | bool or _gnosupervisor_ledger_touched | bool)
              else '(no file was changed)' }}{{
              '' if ansible_check_mode or not _gnosupervisor_heals_this | bool
-             else ((' The autoheal units are retired (the previous override heals).'
+             else ((' The autoheal units are retired (the container runs the supervisor with --heal).'
                     if _gnosupervisor_rescue_timer.rc | default(1) == 0
                     else ' WARNING: the autoheal units could not be retired: check'
                          ~ ' systemctl status gno-autoheal-check.timer (two healers).')
                    if _gnosupervisor_old_heals | bool
-                   else (' The autoheal units are back (the previous setup does not heal).'
+                   else (' The autoheal units are back (the container does not heal).'
                          if _gnosupervisor_rescue_back.rc | default(1) == 0
                          else ' WARNING: the autoheal units could not be put back (no healer):'
                               ~ ' check ' ~ _gnosupervisor_park_dir ~ ' and ' ~ _gnosupervisor_marker ~ '.')) }}{{

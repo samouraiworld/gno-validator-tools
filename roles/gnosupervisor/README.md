@@ -104,8 +104,11 @@ timer heals.
   `/var/lib/gnosupervisor/autoheal-units/`. Neither a hand `systemctl start`
   nor an `enable` can then run autoheal beside the supervisor. If the
   container does not end up running the supervisor with `--heal`, the run
-  fails, and the units go back unless the previous override heals. A run
-  killed halfway leaves the marker: the next run finishes the job.
+  fails and brings the previous files back; the units then go back unless
+  the container, as it runs at that point, is the supervisor with `--heal`.
+  The rescue leaves the container as it is while the state file records a
+  switch or a restore. A run killed halfway leaves the marker: the next run
+  finishes the job.
 - When heal is turned off again, or the node goes back to `state: absent`, the
   role moves the units back and enables the timer only if it was enabled
   before. A unit that roles/autoheal installed again meanwhile wins over the
