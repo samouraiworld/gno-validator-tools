@@ -2,9 +2,9 @@
 {% set n = _gnosupervisor_n %}
 # Docker compose merges this file into docker-compose.yml: the {{ n.service }}
 # service keeps its ports and volumes (gnoland-data, genesis.json) and runs
-# gnoland under gnosupervisor instead of /entrypoint.sh. Remove this file and
-# run `docker compose up -d --no-deps {{ n.service }}` to go back to the plain
-# setup (or apply the role with state: absent).
+# gnoland under gnosupervisor instead of /entrypoint.sh. To go back to the
+# plain setup, apply the role with state: absent (see
+# roles/gnosupervisor/README.md).
 #
 # config.toml is the one already in gnoland-data/config/: the plain entrypoint
 # no longer runs, so changes to .env (peers, moniker) do not reach the node
@@ -12,7 +12,11 @@
 
 services:
   {{ n.service }}:
-    image: "{{ _gnosupervisor_image_ref }}"
+    image: {{ _gnosupervisor_image_ref | to_json }}
+{% if _gnosupervisor_build | bool %}
+    # Built on this host by roles/gnosupervisor: never pulled from a registry.
+    pull_policy: never
+{% endif %}
     # Root, as the plain gnoland containers: the snapshot, restore and autoheal
     # scripts write gnoland-data as root. No capability, read-only root fs.
     user: "0:0"
@@ -24,22 +28,22 @@ services:
       - --data-dir=/gnoroot/gnoland-data
       - --cache-dir=/cache
       - --log-format=json
-      - --role={{ n.role }}
-      - --node-name={{ n.node_name }}
+      - {{ ('--role=' ~ n.role) | to_json }}
+      - {{ ('--node-name=' ~ n.node_name) | to_json }}
 {% if n.prepare_only | bool %}
       - --prepare-only
 {% endif %}
 {% if n.heal | bool %}
       - --heal
-      - --stuck-after={{ n.stuck_after }}
-      - --max-restarts-per-hour={{ n.max_restarts_per_hour }}
+      - {{ ('--stuck-after=' ~ n.stuck_after) | to_json }}
+      - {{ ('--max-restarts-per-hour=' ~ n.max_restarts_per_hour) | to_json }}
 {% if n.trusted_peers | length > 0 %}
-      - --trusted-peers={{ n.trusted_peers }}
+      - {{ ('--trusted-peers=' ~ n.trusted_peers) | to_json }}
 {% endif %}
 {% endif %}
 {% if n.role == 'validator' %}
-      - --missed-blocks-alert={{ n.missed_blocks_alert }}
-      - --downtime-alert-after={{ n.downtime_alert_after }}
+      - {{ ('--missed-blocks-alert=' ~ n.missed_blocks_alert) | to_json }}
+      - {{ ('--downtime-alert-after=' ~ n.downtime_alert_after) | to_json }}
 {% endif %}
 {% if n.metrics_bind | length > 0 %}
       - --metrics-addr=0.0.0.0:9464
@@ -51,6 +55,10 @@ services:
 {% for a in gnosupervisor_gnoland_args %}
       - {{ a | to_json }}
 {% endfor %}
+    # The ledger is a bind-mounted file: compose does not see its content
+    # change. Its sha256 in a label makes a new ledger recreate the container.
+    labels:
+      gnosupervisor.ledger-sha256: {{ gnosupervisor_ledger_sha256 | to_json }}
     # Docker restarts the supervisor, which reads the release to run from the
     # data dir, never from the image. Exit code 3 (a stop the operator lifts,
     # e.g. a prepare-only halt) stays stopped after the capped retries.
@@ -65,8 +73,8 @@ services:
     env_file: [./gnosupervisor.env]
     volumes:
       - ./gnosupervisor-upgrades.json:/etc/gnosupervisor/upgrades.json:ro
-      - {{ n.cache_dir }}:/cache
+      - {{ (n.cache_dir ~ ':/cache') | to_json }}
 {% if n.metrics_bind | length > 0 %}
     ports:
-      - "{{ n.metrics_bind }}:9464"
+      - {{ (n.metrics_bind ~ ':9464') | to_json }}
 {% endif %}

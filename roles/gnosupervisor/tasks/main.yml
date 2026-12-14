@@ -9,12 +9,18 @@
     that:
       - gnosupervisor_nodes | length > 0
       - gnosupervisor_ledger_sha256 is match('^[0-9a-f]{64}$')
+      - gnosupervisor_ledger_gno_commit is match('^[0-9a-f]{40}$')
+      # One override file per deploy dir: one supervised node per dir.
+      - gnosupervisor_nodes | map(attribute='dir', default='')
+          | map('regex_replace', '/+$', '') | unique | length == gnosupervisor_nodes | length
       - >-
         (gnosupervisor_image | length > 0 and gnosupervisor_image is search('@sha256:[0-9a-f]{64}$'))
         or (gnosupervisor_image | length == 0 and gnosupervisor_version is match('^[0-9a-f]{40}$'))
     fail_msg: >-
-      Set gnosupervisor_nodes for this host, gnosupervisor_ledger_sha256 (64 hex),
-      and either gnosupervisor_image as name@sha256:<digest> or
+      Set gnosupervisor_nodes for this host (one node per dir), the ledger pin
+      gnosupervisor_ledger_gno_commit (40 hex) and gnosupervisor_ledger_sha256
+      (64 hex) for a ledger that records every halt the chain has crossed, and
+      either gnosupervisor_image as name@sha256:<digest> or
       gnosupervisor_version as a full 40-character commit.
 
 - name: Set the supervisor image reference
@@ -56,6 +62,15 @@
         dest: "{{ gnosupervisor_src_dir }}"
         version: "{{ gnosupervisor_version }}"
         force: true
+
+    # COPY . . in deploy/Dockerfile: no file outside the pinned commit.
+    - name: Remove untracked files from the checkout
+      ansible.builtin.command:
+        argv: [git, clean, -ffdx]
+        chdir: "{{ gnosupervisor_src_dir }}"
+      register: _gnosupervisor_git_clean
+      changed_when: _gnosupervisor_git_clean.stdout | length > 0
+      when: not ansible_check_mode
 
     - name: Look for an image already built from that commit
       ansible.builtin.command:
