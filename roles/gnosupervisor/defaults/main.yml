@@ -1,0 +1,93 @@
+---
+# defaults file for roles/gnosupervisor
+# Runs gnoland under gnosupervisor (samouraiworld/gno-node-supervisor) for the
+# compose-deployed nodes listed in gnosupervisor_nodes. The role writes a
+# docker-compose.override.yml next to the node's own docker-compose.yml: same
+# service, same deploy dir, same ports and gnoland-data, only the image and the
+# command change. Rollback: state: absent removes the override and the node
+# runs its plain image again. See README.md.
+
+# Master switch. false: the play skips the role.
+gnosupervisor_enabled: false
+
+# --- Supervisor image ------------------------------------------------------
+# No image of the supervisor is published yet: by default the role builds one
+# on the host from this commit of gno-node-supervisor (deploy/Dockerfile, whose
+# base images are pinned by digest), tagged gnosupervisor:<commit>. Pin a full
+# 40-character commit, never a branch.
+gnosupervisor_version: "7c32dc97445dd2ad692288bef912b338f8c2e257"
+gnosupervisor_repo_url: "https://github.com/samouraiworld/gno-node-supervisor.git"
+gnosupervisor_src_dir: "/opt/gno-node-supervisor"
+# A published image instead of a local build: name@sha256:<digest> (a digest
+# is required). Empty: build from gnosupervisor_version.
+gnosupervisor_image: ""
+
+# --- Upgrade ledger --------------------------------------------------------
+# The chain's upgrades.json, from a pinned gno commit and checked by sha256.
+# The supervisor runs what it pins: update both values together (for example
+# once a halt is recorded upstream). Default: gnoland-1 at gnolang/gno
+# 9f71d6e7, which does NOT record the v1.9.0 halt yet.
+gnosupervisor_ledger_gno_commit: "9f71d6e74522dedf848021ed5399f9499dfb1ce7"
+gnosupervisor_ledger_path: "misc/deployments/mainnet.gno.land/upgrades.json"
+gnosupervisor_ledger_url: "https://raw.githubusercontent.com/gnolang/gno/{{ gnosupervisor_ledger_gno_commit }}/{{ gnosupervisor_ledger_path }}"
+gnosupervisor_ledger_sha256: "0fb22d62de49d7bb8827fc9537c6d1a268521836e9ca664ba81bb5fc1ebfb774"
+
+# --- Host paths --------------------------------------------------------------
+# Release cache: one private directory per node (<root>/<service>), owned by
+# root, mode 0700. A validator never shares its cache (design spec 2.3).
+gnosupervisor_cache_root: "/var/cache/gnosupervisor"
+# Where the role records that it turned the Ansible autoheal timer off.
+gnosupervisor_state_dir: "/var/lib/gnosupervisor"
+
+# Recreate the node's container (docker compose up -d --no-deps <service>)
+# when its override, ledger or image changed. false: stage only, the operator
+# recreates it (the autoheal timer is then left as it is, see README.md).
+gnosupervisor_recreate: true
+
+# Arguments passed to `gnoland start` after `--`, the same flags the plain
+# entrypoint uses (the supervisor sets --genesis, --data-dir, --gnoroot-dir).
+gnosupervisor_gnoland_args:
+  - "--skip-genesis-sig-verification"
+  - "--log-level=info"
+  - "--log-format=json"
+
+# --- Nodes -------------------------------------------------------------------
+# Set per host (host_vars), never here. One entry per gnoland instance; each
+# gets its own supervisor (design spec 2.3). Keys (defaults in
+# gnosupervisor_node_defaults below):
+#   service        compose service name of the node (sentry, validator, snapshotter)
+#   dir            the node's deploy dir, where its docker-compose.yml lives
+#   role           sentry | snapshotter | validator
+#   state          present | absent (absent: back to the plain setup)
+#   data_dir       host path of the node's gnoland-data (default <dir>/gnoland-data;
+#                  <dir>/sentry/gnoland-data etc. in compose/validator-sentry-tmkms)
+#   prepare_only   true: at a live halt, prepare the release and stop the node;
+#                  the operator switches (gnosupervisor switch)
+#   heal           true: the supervisor restarts the node when stuck; turns off
+#                  this host's Ansible autoheal timer if that timer heals this node
+#   trusted_peers  comma-separated peer IDs whose heights count for heal
+#   node_name      the node's name in alerts
+#   metrics_bind   host address for Prometheus metrics, e.g. 127.0.0.1:9465
+#                  (empty: no metrics)
+#   allow_validator  must be true for role validator (validator last, see README)
+# Example:
+#   gnosupervisor_nodes:
+#     - { service: snapshotter, dir: /root/gnoland1-snapshotter, role: snapshotter }
+gnosupervisor_nodes: []
+
+gnosupervisor_node_defaults:
+  state: present
+  data_dir: ""
+  prepare_only: true
+  heal: false
+  trusted_peers: ""
+  node_name: ""
+  metrics_bind: ""
+  allow_validator: false
+  # Alert settings (see gno-node-supervisor docs/heal.md). The webhook URL is
+  # never set here: it goes in <dir>/gnosupervisor.env on the host (mode 0600).
+  stuck_after: "10m"
+  max_restarts_per_hour: 3
+  missed_blocks_alert: 20
+  downtime_alert_after: "5m"
+  extra_args: []

@@ -1,0 +1,4 @@
+---
+# First line of every override this role writes: the role only ever replaces
+# or removes an override that carries it.
+gnosupervisor_override_marker: "Rendered by roles/gnosupervisor (gno-validator-tools). Do not edit by hand."

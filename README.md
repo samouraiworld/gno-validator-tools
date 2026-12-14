@@ -172,6 +172,15 @@ ansible-playbook -i inventory.yaml install-snapshotter.yml --tags snapshotter
 
 See `roles/snapshotter/README.md`.
 
+### Step 7 — gnosupervisor (optional, after the node runs)
+
+```bash
+ansible-playbook -i inventory.yaml install-gnosupervisor.yml --limit <host>
+```
+
+Runs a deployed node under gno-node-supervisor (halt switch, opt-in heal),
+`prepare-only` first. Rollout order: `roles/gnosupervisor/README.md`.
+
 ---
 
 ## Playbook reference
@@ -260,6 +269,20 @@ Scaleway Object Storage. See `roles/snapshotter/README.md`.
 
 ```bash
 ansible-playbook -i inventory.yaml install-snapshotter.yml --tags snapshotter
+```
+
+### `install-gnosupervisor.yml`
+
+**Purpose:** Run the compose-deployed nodes listed in a host's
+`gnosupervisor_nodes` under gnosupervisor, through a
+`docker-compose.override.yml` next to each node's compose file
+(`prepare-only` by default, heal off). Enabling heal on the node the Ansible
+autoheal timer heals turns that timer off. Rollback: `state: absent`. See
+`roles/gnosupervisor/README.md`.
+
+```bash
+ansible-playbook -i inventory.yaml install-gnosupervisor.yml --limit <host> --check --diff
+ansible-playbook -i inventory.yaml install-gnosupervisor.yml --limit <host>
 ```
 
 ---

@@ -1,0 +1,121 @@
+---
+# tasks file for roles/gnosupervisor — run the nodes listed in
+# gnosupervisor_nodes under gnosupervisor, through a compose override file.
+# No secret is rendered: the webhook URL goes in <dir>/gnosupervisor.env,
+# filled by hand on the host.
+
+- name: Assert the role variables
+  ansible.builtin.assert:
+    that:
+      - gnosupervisor_nodes | length > 0
+      - gnosupervisor_ledger_sha256 is match('^[0-9a-f]{64}$')
+      - >-
+        (gnosupervisor_image | length > 0 and gnosupervisor_image is search('@sha256:[0-9a-f]{64}$'))
+        or (gnosupervisor_image | length == 0 and gnosupervisor_version is match('^[0-9a-f]{40}$'))
+    fail_msg: >-
+      Set gnosupervisor_nodes for this host, gnosupervisor_ledger_sha256 (64 hex),
+      and either gnosupervisor_image as name@sha256:<digest> or
+      gnosupervisor_version as a full 40-character commit.
+
+- name: Set the supervisor image reference
+  ansible.builtin.set_fact:
+    _gnosupervisor_image_ref: >-
+      {{ gnosupervisor_image if gnosupervisor_image | length > 0
+         else 'gnosupervisor:' ~ gnosupervisor_version }}
+    _gnosupervisor_build: "{{ gnosupervisor_image | length == 0 }}"
+    _gnosupervisor_any_present: >-
+      {{ gnosupervisor_nodes | rejectattr('state', 'defined') | list | length > 0
+         or gnosupervisor_nodes | selectattr('state', 'defined')
+              | selectattr('state', 'equalto', 'present') | list | length > 0 }}
+
+- name: Create the role's state dir and the cache root
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+  loop:
+    - "{{ gnosupervisor_state_dir }}"
+    - "{{ gnosupervisor_cache_root }}"
+
+# --- Supervisor image ----------------------------------------------------------
+- name: Build the supervisor image from the pinned commit
+  when:
+    - _gnosupervisor_build | bool
+    - _gnosupervisor_any_present | bool
+  block:
+    - name: Ensure git is installed
+      ansible.builtin.apt:
+        name: git
+        state: present
+
+    - name: Check out gno-node-supervisor at the pinned commit
+      ansible.builtin.git:
+        repo: "{{ gnosupervisor_repo_url }}"
+        dest: "{{ gnosupervisor_src_dir }}"
+        version: "{{ gnosupervisor_version }}"
+        force: true
+
+    - name: Look for an image already built from that commit
+      ansible.builtin.command:
+        argv:
+          - docker
+          - image
+          - inspect
+          - --format
+          - "{{ '{{' }} index .Config.Labels \"org.opencontainers.image.revision\" {{ '}}' }}"
+          - "{{ _gnosupervisor_image_ref }}"
+      register: _gnosupervisor_image_inspect
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Refuse an image tag built from another commit
+      ansible.builtin.assert:
+        that:
+          - _gnosupervisor_image_inspect.rc != 0
+            or _gnosupervisor_image_inspect.stdout | trim == gnosupervisor_version
+        fail_msg: >-
+          {{ _gnosupervisor_image_ref }} exists but carries revision
+          '{{ _gnosupervisor_image_inspect.stdout | trim }}'. Remove it
+          (docker image rm {{ _gnosupervisor_image_ref }}) and run again.
+
+    - name: Build the supervisor image (deploy/Dockerfile, a few minutes)
+      ansible.builtin.command:
+        argv:
+          - docker
+          - build
+          - --file
+          - deploy/Dockerfile
+          - --label
+          - "org.opencontainers.image.revision={{ gnosupervisor_version }}"
+          - --tag
+          - "{{ _gnosupervisor_image_ref }}"
+          - .
+        chdir: "{{ gnosupervisor_src_dir }}"
+      environment:
+        DOCKER_BUILDKIT: "1"
+      when:
+        - _gnosupervisor_image_inspect.rc != 0
+        - not ansible_check_mode
+      changed_when: true
+      register: _gnosupervisor_image_built
+
+- name: Pull the published supervisor image
+  ansible.builtin.command:
+    argv: [docker, pull, "{{ _gnosupervisor_image_ref }}"]
+  when:
+    - not (_gnosupervisor_build | bool)
+    - _gnosupervisor_any_present | bool
+    - not ansible_check_mode
+  register: _gnosupervisor_image_pulled
+  changed_when: "'Downloaded newer image' in _gnosupervisor_image_pulled.stdout"
+
+# --- Nodes ---------------------------------------------------------------------
+- name: Apply each node
+  ansible.builtin.include_tasks: node.yml
+  loop: "{{ gnosupervisor_nodes }}"
+  loop_control:
+    loop_var: gnosupervisor_node
+    label: "{{ gnosupervisor_node.dir | default('?') }} {{ gnosupervisor_node.service | default('?') }}"
