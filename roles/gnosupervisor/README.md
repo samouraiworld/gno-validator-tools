@@ -235,7 +235,7 @@ code 3. The container stays stopped once its capped restarts are spent. Run
 these commands in the node's dir:
 
 ```bash
-docker compose logs <service> | grep alert=          # halt-ready, then the stop
+docker compose logs <service> | grep '"alert"'      # halt-ready, then the stop
 docker compose run --rm --no-deps <service> status --data-dir=/gnoroot/gnoland-data
 docker compose run --rm --no-deps <service> switch --data-dir=/gnoroot/gnoland-data
 docker compose up -d --no-deps <service>             # starts the new release
