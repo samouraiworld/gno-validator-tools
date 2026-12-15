@@ -118,10 +118,12 @@ runs on the **dedicated signer host** (not the validator), which needs
    ```bash
    # on the validator host; tmkms signs ed25519 only, so check the type first
    # stop here if this prints "not ed25519": tmkms cannot sign that key
+   set -o pipefail   # a failed decode must not leave a short consensus.key
    jq -e '.priv_key["@type"] == "/tm.PrivKeyEd25519"' gnoland-data/secrets/priv_validator_key.json >/dev/null \
      || { echo "not ed25519" >&2; false; } &&
    jq -r '.priv_key.value' gnoland-data/secrets/priv_validator_key.json \
      | base64 -d | head -c 32 | base64 -w0 > consensus.key &&
+   [ "$(base64 -d consensus.key | wc -c)" -eq 32 ] &&
    scp consensus.key <signer-host>:/root/<gno_dir>/tmkms/secrets/consensus.key
    ```
 
