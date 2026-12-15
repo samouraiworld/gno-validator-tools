@@ -141,7 +141,7 @@ The full list, with comments, is in `defaults/main.yml`. Set them per host
 | --- | --- | --- |
 | `gnosupervisor_enabled` | `false` | opt-in per host |
 | `gnosupervisor_nodes` | `[]` | one entry per gnoland instance (below) |
-| `gnosupervisor_version` | `1dd44a97…` | gno-node-supervisor commit the image is built from |
+| `gnosupervisor_version` | `611372b2…` | gno-node-supervisor commit the image is built from |
 | `gnosupervisor_image` | `""` | published image `name@sha256:…` instead of a local build |
 | `gnosupervisor_ledger_gno_commit` / `gnosupervisor_ledger_sha256` | required | pinned upgrade ledger; set both together |
 | `gnosupervisor_recreate` | `true` | run `docker compose up -d` for each node |
