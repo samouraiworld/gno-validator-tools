@@ -15,7 +15,7 @@ gnosupervisor_enabled: false
 # on the host from this commit of gno-node-supervisor (deploy/Dockerfile, whose
 # base images are pinned by digest), tagged gnosupervisor:<commit>. Pin a full
 # 40-character commit, never a branch.
-gnosupervisor_version: "7c32dc97445dd2ad692288bef912b338f8c2e257"
+gnosupervisor_version: "1dd44a97f945d2c646d618fbcda552e5ca9cff1e"
 gnosupervisor_repo_url: "https://github.com/samouraiworld/gno-node-supervisor.git"
 gnosupervisor_src_dir: "/opt/gno-node-supervisor"
 # A published image instead of a local build: name@sha256:<digest> (a digest
