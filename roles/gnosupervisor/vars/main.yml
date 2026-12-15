@@ -1,0 +1,68 @@
+---
+# First line of every override this role writes: the role only ever replaces
+# or removes an override that carries it.
+gnosupervisor_override_marker: "Rendered by roles/gnosupervisor (gno-validator-tools). Do not edit by hand."
+
+# Where the role parks the Ansible autoheal units of a node the supervisor
+# heals: out of /etc/systemd/system, nothing can start them by mistake.
+_gnosupervisor_park_dir: "{{ gnosupervisor_state_dir }}/autoheal-units"
+
+# Parks the autoheal units. The marker records the node (line 1) and whether
+# the timer was enabled before the role first parked it (line 2), kept across
+# reruns. It is written first: a run killed halfway leaves the marker, and
+# the next run finishes the park or puts the units back. Env: PARK, MARKER, NODE.
+_gnosupervisor_park_cmd: |
+  set -euo pipefail
+  if [ -f "$MARKER" ] && [ "$(sed -n 1p "$MARKER")" = "$NODE" ]; then
+    state=$(sed -n 2p "$MARKER"); state=${state:-enabled}
+  elif systemctl is-enabled --quiet gno-autoheal-check.timer 2>/dev/null; then
+    state=enabled
+  else
+    state=disabled
+  fi
+  install -d -m 0700 "$PARK"
+  printf '%s\n%s\n' "$NODE" "$state" > "$MARKER.tmp"
+  chmod 0600 "$MARKER.tmp"
+  mv -f "$MARKER.tmp" "$MARKER"
+  systemctl disable --now gno-autoheal-check.timer >/dev/null 2>&1 \
+    || systemctl stop gno-autoheal-check.timer >/dev/null 2>&1 || true
+  moved=0
+  for u in gno-autoheal-check.timer gno-autoheal-check.service; do
+    if [ -e "/etc/systemd/system/$u" ]; then
+      mv -f "/etc/systemd/system/$u" "$PARK/$u"; moved=1
+    fi
+  done
+  systemctl daemon-reload
+  for u in gno-autoheal-check.timer gno-autoheal-check.service; do
+    st=$(systemctl show --property=ActiveState --value "$u" 2>/dev/null || true)
+    case "$st" in active|activating|deactivating|reloading)
+      echo "$u still $st" >&2; exit 1;;
+    esac
+  done
+  echo "moved=$moved"
+
+# Puts the parked units back and enables the timer if it was enabled before.
+# Acts only on this role's marker for this node. A unit reinstalled in /etc
+# meanwhile (roles/autoheal) wins over the parked copy. Fails, marker kept,
+# when the timer must come back on and its unit is nowhere.
+# Env: PARK, MARKER, NODE.
+_gnosupervisor_unpark_cmd: |
+  set -euo pipefail
+  if [ ! -f "$MARKER" ] || [ "$(sed -n 1p "$MARKER")" != "$NODE" ]; then
+    echo "no marker for this node"; exit 0
+  fi
+  state=$(sed -n 2p "$MARKER"); state=${state:-enabled}
+  for u in gno-autoheal-check.timer gno-autoheal-check.service; do
+    if [ -e "$PARK/$u" ]; then
+      if [ -e "/etc/systemd/system/$u" ]; then rm -f "$PARK/$u"
+      else mv -f "$PARK/$u" "/etc/systemd/system/$u"; fi
+    fi
+  done
+  systemctl daemon-reload
+  if [ "$state" = enabled ]; then
+    if [ ! -e /etc/systemd/system/gno-autoheal-check.timer ]; then
+      echo "gno-autoheal-check.timer is neither in $PARK nor in /etc/systemd/system" >&2; exit 1
+    fi
+    systemctl enable --now gno-autoheal-check.timer
+  fi
+  rm -f "$MARKER"

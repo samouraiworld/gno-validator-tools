@@ -1,0 +1,34 @@
+---
+# =============================================================================
+# Run gnoland nodes under gnosupervisor (samouraiworld/gno-node-supervisor):
+# the supervisor switches the node to the next release at a halt GovDAO votes
+# and, when asked, heals it. Per host, opt in with host_vars:
+#
+#   gnosupervisor_enabled: true
+#   gnosupervisor_nodes:
+#     - { service: snapshotter, dir: /root/gnoland1-snapshotter, role: snapshotter }
+#
+#   ansible-playbook -i inventory.yaml install-gnosupervisor.yml --limit <host> --check --diff
+#   ansible-playbook -i inventory.yaml install-gnosupervisor.yml --limit <host>
+#
+# Each node is switched with a compose override next to its docker-compose.yml
+# (prepare-only by default: at a halt the node stops and the operator
+# switches). Rollback: set the node's state to absent and run again.
+# Enabling heal on the node the Ansible autoheal timer heals turns that timer
+# off, and turning heal off turns it back on. Rollout order and operator
+# commands: roles/gnosupervisor/README.md.
+#
+# Variables (host_vars / group_vars, never play vars): see
+# roles/gnosupervisor/defaults/main.yml.
+# =============================================================================
+
+- name: Run gnoland under gnosupervisor
+  hosts: "{{ target | default('all') }}"
+  become: false
+
+  tasks:
+    - name: Deploy gnosupervisor role
+      ansible.builtin.include_role:
+        name: gnosupervisor
+      when: gnosupervisor_enabled | default(false) | bool
+      tags: [gnosupervisor]

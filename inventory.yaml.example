@@ -72,6 +72,11 @@ all:
           alloy_bearer_token: "<METRICS_BEARER_TOKEN>"
           alloy_metrics_targets:
             - { job: "gno-sentry", service: "node_exporter", address: "127.0.0.1:9100" }
+          # --- gnosupervisor (optional — see install-gnosupervisor.yml) ----------
+          # Rollout order and keys: roles/gnosupervisor/README.md.
+          # gnosupervisor_enabled: true
+          # gnosupervisor_nodes:
+          #   - { service: snapshotter, dir: /root/gnoland1-snapshotter, role: snapshotter }
 
     # --- tmkms signer host (optional, tcp mode only — see TMKMS.md §4) ----------
     # signers:

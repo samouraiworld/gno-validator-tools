@@ -1,0 +1,312 @@
+# Role: gnosupervisor
+
+Runs compose-deployed gnoland nodes under
+[gnosupervisor](https://github.com/samouraiworld/gno-node-supervisor). The
+supervisor starts `gnoland` as its child and picks the release from the chain's
+upgrade ledger. At a halt voted by GovDAO, it prepares and verifies the next
+release. When asked, it also heals a stuck node.
+
+The role changes no node file. For each node, it writes a
+`docker-compose.override.yml` next to the node's own `docker-compose.yml`.
+Docker compose merges the two files. The service keeps its name, deploy dir,
+ports, `gnoland-data` and `genesis.json`. Only the image and the command change.
+`snapshot.sh` (roles/snapshotter) keeps working, and so does `autoheal.sh`
+(roles/autoheal) on a node the supervisor does not heal, because they act on
+the same service in the same dir.
+
+## What the role does
+
+Per host (`gnosupervisor_enabled: true` and `gnosupervisor_nodes`):
+
+1. Builds the supervisor image on the host from a pinned commit
+   (`gnosupervisor_version`, `deploy/Dockerfile`), with the tag
+   `gnosupervisor:<commit>`. If the tag already exists with the same
+   revision label, the build is skipped. No supervisor image is published
+   yet. To use a published image instead, set `gnosupervisor_image` to
+   `name@sha256:<digest>`.
+2. Pauses the host's snapshot and autoheal timers while it changes a node,
+   refuses to act while a snapshot or an autoheal run is in progress, and
+   starts the paused timers again at the end, even after a failure. The paused
+   timers are written to `/var/lib/gnosupervisor/paused-timers` first, so a run
+   killed halfway leaves them for the next run to start. Only timers still
+   installed and enabled are started again: a timer turned off (disabled) by
+   the role or the operator stays off.
+3. For each node with `state: present`:
+   - checks the node is deployed and that its `gnoland-data/config/config.toml`
+     is one the supervisor runs: pebbledb, `halt_height = 0`,
+     `skip_upgrade_height = 0`, RPC on TCP port 26657;
+   - downloads the upgrade ledger from a pinned gno commit and checks its sha256;
+   - creates `gnosupervisor.env` (mode 0600, empty) if it is missing;
+   - renders the override, checks it with `docker compose config`, then runs
+     `docker compose up -d --no-deps <service>`. Compose recreates the container
+     when the override, the image or the ledger changed (the ledger's sha256 is
+     a label), and leaves it alone otherwise. Just before, it refuses when the
+     supervisor's state file records a switch or a restore in progress (a
+     recreate would stop it halfway). The role never starts a stopped
+     container, or one removed by `docker compose down`: when its files
+     changed it is recreated with `--no-start` and stays stopped (an operator
+     stop: a validator in maintenance, a prepare-only halt, a key move). Start
+     it by hand. `heal: true` on a stopped node fails the run. A run killed
+     during the recreate can leave no container: run
+     `docker compose up -d --no-deps <service>` by hand.
+   - after a recreate, waits until the supervisor runs and has started gnoland
+     (status `running`, no restart, `starting gnoland` logged since its start,
+     `--heal` as asked). If it does not within `gnosupervisor_ready_timeout`
+     (300 s), the run fails. A container the run did not recreate must run
+     the supervisor image with `--heal` as asked and have stayed up 30 s (a
+     crash loop fails; a Docker restart or a log rotation does not). The
+     Ansible autoheal units are never left retired beside a node the
+     supervisor does not heal, nor in place beside one it heals.
+   - on any failure after a change, puts the previous override back, and the
+     previous ledger if the previous override was made for it (a copy that
+     failed the pin stays replaced). It brings the container back to them if
+     it was running or the run had recreated it; a container that was not
+     running stays not running. If the run was putting the autoheal units
+     back, it retires them again once the container heals again, and says so
+     when it cannot.
+4. For each node with `state: absent`: removes the override, recreates the
+   container with its plain image, then removes the ledger copy. A failure
+   puts the override and the ledger back, as above. It refuses
+   during a switch or a restore, and, unless the node has
+   `plain_image_confirmed: true`, when the supervisor's state file records a
+   live switch, a pending halt or a stop the operator lifts (see "Rollback").
+
+The container runs as root, like the plain gnoland containers, so the root-based
+snapshot, restore and autoheal scripts keep working. It has no capabilities, a
+read-only root filesystem and `no-new-privileges`. It restarts at most 5 times
+(`on-failure:5`) and gets 75 s to stop.
+
+The role refuses to replace a `docker-compose.override.yml` it did not write,
+or a `gnosupervisor-upgrades.json` that is not a regular file, and accepts one supervised node per deploy dir (one override file per dir).
+
+## One healer per node
+
+Once the supervisor heals a node, Samourai stops using Ansible autoheal on it.
+The supervisor's heal replaces both parts of autoheal: a restart, then, on a
+sentry with `snapshot_restore: true`, a snapshot restore (gno-node-supervisor
+`docs/heal.md` and `docs/restore.md`).
+
+The Ansible autoheal units (`gno-autoheal-check.timer` and `.service`,
+roles/autoheal) heal exactly one node per host: the node whose dir the unit
+runs `check-stuck.sh` from (`ExecStart`), when the `autoheal.sh` in that dir
+names the node's service (on a sentry host: the sentry, never the
+snapshotter). An `autoheal.sh` left in another dir by an earlier install does
+not count. The role fails if the unit is installed but systemd has not loaded
+its current file (run `systemctl daemon-reload`), or if its `ExecStart` does
+not run `<dir>/check-stuck.sh` directly: it cannot tell then which node the
+timer heals.
+
+- When a node with `heal: true` is that node, the role retires the units
+  before it changes the container (the timers are paused during the run
+  anyway): it writes the marker `/var/lib/gnosupervisor/autoheal-timer-off`
+  (the node, and whether the timer was enabled), stops and disables the timer,
+  then moves both unit files out of `/etc/systemd/system` to
+  `/var/lib/gnosupervisor/autoheal-units/`. Neither a hand `systemctl start`
+  nor an `enable` can then run autoheal beside the supervisor. If the
+  container does not end up running the supervisor with `--heal`, the run
+  fails and brings the previous files back; the units then go back unless
+  the container, as it runs at that point, is the supervisor with `--heal`.
+  The rescue leaves the container as it is while the state file records a
+  switch or a restore. A run killed halfway leaves the marker: the next run
+  finishes the job.
+- When heal is turned off again, or the node goes back to `state: absent`, the
+  role moves the units back and enables the timer only if it was enabled
+  before. A unit that roles/autoheal installed again meanwhile wins over the
+  parked copy.
+- On any other node (for example the snapshotter), the role never touches the
+  units.
+- Do not run `install-autoheal.yml` on a host where the supervisor heals: it
+  installs the units again. If you do, run `install-gnosupervisor.yml` again
+  right after; it retires them again.
+
+- On that node, `prepare_only: false` needs `heal: true`. `check-stuck.sh` does
+  not recognise a voted halt: after an automatic switch, the node waits at the
+  halt with its RPC up until 2/3 of the power has switched (possibly hours),
+  and the timer would restore a snapshot taken below the halt. In
+  prepare-only, the node stops at the halt and the timer takes no action on a
+  stopped node.
+- Write `dir` exactly as `autoheal_deploy_dir` (no trailing slash). The role
+  resolves both paths to find the healed node, then fails if the two are
+  spelled differently (for example through a symlink).
+
+With `gnosupervisor_recreate: false`, the role only stages the files, leaves the
+autoheal units as they are, and refuses `heal: true` and `state: absent`.
+
+## Variables
+
+The full list, with comments, is in `defaults/main.yml`. Set them per host
+(host_vars), never as play vars.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `gnosupervisor_enabled` | `false` | opt-in per host |
+| `gnosupervisor_nodes` | `[]` | one entry per gnoland instance (below) |
+| `gnosupervisor_version` | `611372b2…` | gno-node-supervisor commit the image is built from |
+| `gnosupervisor_image` | `""` | published image `name@sha256:…` instead of a local build |
+| `gnosupervisor_ledger_gno_commit` / `gnosupervisor_ledger_sha256` | required | pinned upgrade ledger; set both together |
+| `gnosupervisor_recreate` | `true` | run `docker compose up -d` for each node |
+| `gnosupervisor_allow_unguarded` | `false` | lifts the refusal of a validator; tests only (see "Not supported yet") |
+| `gnosupervisor_ready_timeout` | `300` | seconds to wait after a recreate for the supervisor to start gnoland |
+| `gnosupervisor_gnoland_args` | as the plain entrypoint | flags after `--` for `gnoland start` |
+
+Keys of a `gnosupervisor_nodes` entry:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `service` | required | compose service name (`sentry`, `validator`, `snapshotter`) |
+| `dir` | required | the node's deploy dir (holds its `docker-compose.yml`); one node per dir |
+| `role` | required | `sentry`, `snapshotter` or `validator`; `validator` exactly for the `validator` service |
+| `state` | `present` | `absent`: back to the plain setup |
+| `data_dir` | `<dir>/gnoland-data` | in `compose/validator-sentry-tmkms/`: `<dir>/sentry/gnoland-data` or `<dir>/validator/gnoland-data` |
+| `prepare_only` | `true` | at a halt, prepare and stop; the operator switches; `false` on the autoheal timer's node needs `heal: true` |
+| `heal` | `false` | the supervisor restarts the node when it is stuck; retires the autoheal units if they heal this node |
+| `snapshot_restore` | `false` | sentry with `heal: true` only: restore a snapshot when a restart does not unstick the node |
+| `snapshot_source` | `""` | `https://` URL of the snapshots (host, port, path); empty: the supervisor's default, `https://snapshots.gno.land` |
+| `trusted_peers` | `""` | peer IDs whose heights count for heal |
+| `node_name` | `<host>-<service>` | the node's name in alerts |
+| `metrics_bind` | `""` | `127.0.0.1:<port>` to publish Prometheus metrics (localhost only: docker ports bypass ufw) |
+| `stuck_after`, `max_restarts_per_hour` | `10m`, `3` | heal settings (at least `1m` and `1`) |
+| `missed_blocks_alert`, `downtime_alert_after` | `20`, `5m` | validator alerts |
+| `allow_validator` | `false` | must be `true` for `role: validator` (not supported yet) |
+| `extra_args` | `[]` | more `gnosupervisor run` flags |
+| `plain_image_confirmed` | `false` | `state: absent` after a live switch, with a pending halt or an operator stop: `.env` `IMAGES=` is the release the node must run |
+
+The webhook URL for alerts is never set in the repository. Fill
+`GNOSUPERVISOR_WEBHOOK_URL=` in `<dir>/gnosupervisor.env` on the host (mode 0600).
+Then recreate the container: `docker compose up -d --no-deps <service>`.
+
+Example host_vars for a sentry host, phase 1:
+
+```yaml
+gnosupervisor_enabled: true
+gnosupervisor_ledger_gno_commit: "<gno commit whose ledger records every halt crossed>"
+gnosupervisor_ledger_sha256: "<sha256 of that upgrades.json>"
+gnosupervisor_nodes:
+  - { service: snapshotter, dir: /root/gnoland1-snapshotter, role: snapshotter }
+```
+
+## Rollout (design spec 6.1)
+
+Before the first deploy, the pinned ledger must record every halt the chain
+has crossed. gno `9f71d6e7` records the halts up to v1.8.0, not v1.9.0. After
+the v1.9.0 halt, pin a gno commit whose ledger records it, together with its
+sha256 (`sha256sum upgrades.json`). Otherwise the supervisor stops: it finds
+the node past a halt its ledger does not know.
+
+1. **Snapshotter node, `prepare_only: true`, heal off.** Watch the logs: the
+   node follows the chain, and at the next voted halt you should see
+   `alert=halt-scheduled`, then `halt-ready`. At the halt, the node stops; see
+   "At a halt" below.
+2. **Sentry, `prepare_only: true`.** Same checks. Heal stays off, so the Ansible
+   autoheal timer keeps healing the sentry.
+3. **Automatic switch** (`prepare_only: false`) on the snapshotter, once one
+   halt went well in prepare-only.
+4. **Automatic switch and heal on the sentry** (`prepare_only: false`,
+   `heal: true`, `snapshot_restore: true`, together: see "One healer per
+   node"). This retires that host's Ansible autoheal units. Heal needs trusted
+   peers: the sentry's `persistent_peers` count, or set `trusted_peers`.
+5. **Validator last**, after one successful halt on the other nodes:
+   `role: validator`, `allow_validator: true`, and `data_dir` for the nested
+   layout. The supervisor never starts or stops tmkms. **Not supported yet**:
+   see below.
+
+Each step:
+
+```bash
+ansible-playbook -i inventory.yaml install-gnosupervisor.yml --limit <host> --check --diff
+ansible-playbook -i inventory.yaml install-gnosupervisor.yml --limit <host>
+```
+
+## Not supported yet
+
+The role refuses a validator (`role: validator`) until one lock is shared by
+this role, `snapshot.sh`, `autoheal.sh` and `restore.sh`. Today the role pauses
+the timers, which does not stop a run started by hand or a timer started again
+by a reboot during the run. The supervisor never restores a validator on its
+own either: heal alerts `heal-restore-proposed` and the operator decides.
+
+`gnosupervisor_allow_unguarded: true` lifts the refusal, for tests on a
+throwaway host only.
+
+## At a halt (prepare-only)
+
+The supervisor prepares the release, stops the node at the halt and exits with
+code 3. The container stays stopped once its capped restarts are spent. Run
+these commands in the node's dir:
+
+```bash
+docker compose logs <service> | grep '"alert"'      # halt-ready, then the stop
+docker compose run --rm --no-deps <service> status --data-dir=/gnoroot/gnoland-data
+docker compose run --rm --no-deps <service> switch --data-dir=/gnoroot/gnoland-data
+docker compose up -d --no-deps <service>             # starts the new release
+```
+
+Before the halt, stop the snapshot timer on the snapshotter's host
+(`systemctl stop gno-snapshot.timer`) and start it again after the switch:
+`snapshot.sh` starts the node again after each snapshot, so the stopped node
+would be restarted every hour.
+
+`status`, `switch` and `resume` refuse to run while the supervisor runs, because
+they take the data dir lock. For a failed switch or a crash loop, run `resume`
+the same way. Details: gno-node-supervisor `README.md` and `docs/heal.md`.
+
+## Rollback to the plain setup
+
+Set `state: absent` on the node and run the playbook again. The role removes the
+override, recreates the container with the image in `.env` (`IMAGES=`), removes
+the ledger copy, and puts the autoheal units back if it had retired them
+(enabled if they were).
+`gnosupervisor.env`, the release cache (`/var/cache/gnosupervisor/`) and the
+supervisor's state file in `gnoland-data` stay on the host. The plain node
+ignores them.
+
+After a live switch, the node runs a newer release than the one in `.env`, and
+the old release refuses to start past the halt. With a pending halt or a stop
+at a halt, the plain node goes back to the manual upgrade. Without the
+supervisor's state file (`gnoland-data/gnosupervisor.state`, written when it
+starts), the role cannot tell what the node ran. In these cases it refuses the
+rollback: set `IMAGES=` to the release the node must run
+(`gnosupervisor status`, or the `switch-done` alert), then set
+`plain_image_confirmed: true` on the node. The role always refuses during a
+switch or a restore.
+
+## Limits
+
+- After any run of roles/autoheal (`install-autoheal.yml`), run
+  `install-gnosupervisor.yml` again on that host: roles/autoheal installs the
+  autoheal units again, and this role is what retires them on a node the
+  supervisor heals.
+- A run killed halfway (lost connection, reboot) skips the role's clean-up.
+  Run the playbook again: it starts the paused timers and brings each node in
+  line with its files. If no container is left, start it by hand
+  (`docker compose up -d --no-deps <service>`), then run again. Check the
+  autoheal units with `systemctl is-enabled gno-autoheal-check.timer` and
+  `ls /var/lib/gnosupervisor/autoheal-units/`.
+- The state file is read just before the recreate, not under a lock: a switch
+  or a restore that starts in the seconds left is not caught. A restore resumes
+  after a restart (gno-node-supervisor `docs/restore.md`); still, run the role
+  outside a halt window.
+- The readiness check shows the supervisor started gnoland. It does not check
+  the RPC, the height or the signer: watch the node's metrics and alerts after
+  each step.
+
+- While the override is in place, the plain entrypoint does not run. Changes to
+  `.env` (peers, moniker) do not reach `config.toml`. Edit
+  `gnoland-data/config/config.toml`, or roll back, change, and apply again.
+  A changed `.env` still changes the compose config: the next run recreates
+  (restarts) the supervised container.
+- No supervisor image is published, so the role builds one on the host. The
+  build takes a few minutes and needs network access to GitHub and the image
+  registries.
+- `restart: on-failure:5` (as gno-node-supervisor's `deploy/compose.yml`): after
+  5 failed restarts the container stays stopped, also on a sentry whose autoheal
+  units are retired. Watch for a stopped container whose exit code is not 3.
+- `snapshot.sh` (roles/snapshotter) waits `HEALTH_CHECK_TIMEOUT` (30 s) for the
+  restarted snapshotter's RPC. Under the supervisor, the restart also re-hashes
+  the cached release; raise the timeout in the snapshotter's `.env` if the
+  health check fails.
+- A snapshot restore checks the snapshot's sha256, not its origin. Samourai's
+  own snapshotter is not a source until it publishes a sha256 manifest
+  (gno-node-supervisor `docs/restore.md`).
+- The supervisor checks the genesis sha256 against the ledger. A node of
+  another chain needs that chain's ledger (`gnosupervisor_ledger_*`).
