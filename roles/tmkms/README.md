@@ -81,7 +81,8 @@ and fails with a clear message instead.
    `tmkms_remote_dir`, all mode `0700`.
 4. **Assert node secrets exist**: fail with a clear message if
    `priv_validator_key.json` is absent — the operator runs
-   `gnoland secrets init` manually first (see `DEPLOYMENT_RUNBOOK.md`).
+   `gnoland secrets init` manually first (see `DEPLOYMENT_RUNBOOK.md`; with
+   gno >= v1.9.0 add `-validator-key-type ed25519`).
 5. **Build the tmkms image** (when `tmkms_build_image: true`): copy
    `files/Dockerfile` to the host and run `docker build`.
 6. **Render `tmkms.toml`** from `templates/tmkms.toml.j2` (mode `0600`):
@@ -89,7 +90,9 @@ and fails with a clear message instead.
    `secrets/consensus.key`, `[[validator]]` with `addr = "unix://<tmkms_socket_path>"`.
 7. **Reslice the consensus key**: extract the 32-byte ed25519 seed from
    `priv_validator_key.json` (which stores the 64-byte seed‖pubkey in base64)
-   and write it as `secrets/consensus.key` (base64, mode `0600`). This step
+   and write it as `secrets/consensus.key` (base64, mode `0600`). A task
+   before it checks on every run that the key is ed25519 (the only type tmkms
+   signs); the reslice itself fails instead of leaving a truncated key. This step
    uses `creates:` so an existing key is never silently overwritten — delete
    the file manually after a deliberate key rotation to force a refresh.
 8. **Generate the kms-identity key**: write 32 random bytes (base64) to

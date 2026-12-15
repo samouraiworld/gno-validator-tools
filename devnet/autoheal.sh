@@ -35,15 +35,21 @@ compose() { docker compose --profile phase2 --profile snapshot --profile tmkms "
 # tmkms is opt-in on the devnet (compose profile "tmkms"): the validator signs
 # through it only when its container carries a non-empty TMKMS_LISTEN_ADDR.
 # Only then must tmkms be stopped with it and started again after the restore.
-# Prints "tmkms" or "local"; fails when the mode cannot be read, so the caller
-# aborts instead of guessing (a wrong "local" would leave tmkms unchecked).
+# With gnokms (non-empty GNOKMS_SERVER_ADDR) the node keeps the sign state in
+# priv_validator_state.json, as in local mode, and gnokms keeps none: gnokms
+# stays up and only the validator is stopped and restored.
+# Prints "tmkms", "gnokms" or "local"; fails when the mode cannot be read, so
+# the caller aborts instead of guessing (a wrong "local" would leave tmkms
+# unchecked).
 validator_signer() {
   local cid env
   cid="$(compose ps -a -q validator)" || return 1
   [ -n "$cid" ] || return 1
   # Captured first: with pipefail, 'docker inspect | grep -q' can fail on SIGPIPE.
   env="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$cid")" || return 1
-  if grep -q '^TMKMS_LISTEN_ADDR=.' <<<"$env"; then echo tmkms; else echo local; fi
+  if grep -q '^TMKMS_LISTEN_ADDR=.' <<<"$env"; then echo tmkms
+  elif grep -q '^GNOKMS_SERVER_ADDR=.' <<<"$env"; then echo gnokms
+  else echo local; fi
 }
 
 alert() {
@@ -106,8 +112,13 @@ echo "==> Using snapshot: $LATEST"
 # --- 3. Validator-only local safety check (anti-double-sign) ----------------
 SIGNER_SVCS="validator"
 if [ "$NODE" = "validator" ]; then
+  case "$(cat .signer-mode 2>/dev/null)" in
+    switching-*)
+      alert "restore-aborted" "$NODE: a signer switch is in progress or stopped half-way (.signer-mode) — refusing to restore. Manual intervention required."
+      exit 1 ;;
+  esac
   if ! SIGNER="$(validator_signer)"; then
-    alert "restore-aborted" "$NODE: cannot read the validator container's signer mode (local or tmkms) — refusing to restore. Manual intervention required."
+    alert "restore-aborted" "$NODE: cannot read the validator container's signer mode (local, tmkms or gnokms) — refusing to restore. Manual intervention required."
     exit 1
   fi
   [ "$SIGNER" = "tmkms" ] && SIGNER_SVCS="validator tmkms"

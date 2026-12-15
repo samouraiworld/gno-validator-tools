@@ -39,3 +39,8 @@ propose-validator4.gno
 # this is committed; tmkms/<node>/tmkms.toml and tmkms/Dockerfile ARE tracked.
 tmkms/*/secrets/
 tmkms/run/
+
+# gnokms signer material ('make gnokms-import'): the keybase holds the
+# validator's consensus PRIVATE key, password is its passphrase, auth_keys.json
+# the gnokms TCP identity; gnokms/run/ holds the socket. Never committed.
+gnokms/
