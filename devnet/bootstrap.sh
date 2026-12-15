@@ -109,6 +109,7 @@ for node in "${TMKMS_NODES[@]}"; do
   if ! jq -e '.priv_key["@type"] == "/tm.PrivKeyEd25519"' \
       "$node/gnoland-data/secrets/priv_validator_key.json" >/dev/null; then
     echo "ERROR: $node priv_validator_key.json is not ed25519; tmkms cannot sign it" >&2
+    echo "       Regenerate the devnet keys: make clean-all, then make full-reinit TMKMS=1" >&2
     exit 1
   fi
   jq -r '.priv_key.value' "$node/gnoland-data/secrets/priv_validator_key.json" \

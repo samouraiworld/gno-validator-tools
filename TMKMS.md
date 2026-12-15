@@ -117,7 +117,7 @@ runs on the **dedicated signer host** (not the validator), which needs
 
    ```bash
    # on the validator host; tmkms signs ed25519 only, so check the type first
-   jq -e '.priv_key["@type"] == "/tm.PrivKeyEd25519"' gnoland-data/secrets/priv_validator_key.json
+   jq -e '.priv_key["@type"] == "/tm.PrivKeyEd25519"' gnoland-data/secrets/priv_validator_key.json >/dev/null &&
    jq -r '.priv_key.value' gnoland-data/secrets/priv_validator_key.json \
      | base64 -d | head -c 32 | base64 -w0 > consensus.key
    scp consensus.key <signer-host>:/root/<gno_dir>/tmkms/secrets/consensus.key
@@ -238,7 +238,8 @@ again from the validator host.)
 
 This re-derives the **same** key — it is not a true rotation. A genuine
 identity change (new pubkey) means generating a fresh
-`priv_validator_key.json` (new `gnoland secrets init` in a clean dir) and
+`priv_validator_key.json` (new `gnoland secrets init -validator-key-type
+ed25519` in a clean dir, the flag from gno v1.9.0 on) and
 getting that new pubkey accepted into the active validator set — a
 chain-level/governance action outside this repo's Ansible, not just a file
 swap.
@@ -391,7 +392,8 @@ rm -f tmkms/secrets/consensus_state.json
 
 # 4. New validator identity? (usually yes for a new testnet)
 #    a) generate fresh gnoland secrets in validator/gnoland-data/secrets/
-#       (`gnoland secrets init`, see DEPLOYMENT_RUNBOOK.md §1), then:
+#       (`gnoland secrets init -validator-key-type ed25519` from gno v1.9.0 on,
+#       see DEPLOYMENT_RUNBOOK.md §1), then:
 rm -f tmkms/secrets/consensus.key     # the reslice is `creates:`-guarded (§7):
                                       # without this, the OLD key is kept silently
 #    b) reusing the same consensus key on the new chain? skip step 4 entirely.
@@ -411,7 +413,7 @@ sed -i "s/\"<oldchain>\"/\"${NEW_CHAIN}\"/g" tmkms/tmkms.toml
 grep -c "${NEW_CHAIN}" tmkms/tmkms.toml    # must print 3
 
 jq -e '.priv_key["@type"] == "/tm.PrivKeyEd25519"' \
-  validator/gnoland-data/secrets/priv_validator_key.json   # must print true
+  validator/gnoland-data/secrets/priv_validator_key.json >/dev/null &&
 jq -r '.priv_key.value' validator/gnoland-data/secrets/priv_validator_key.json \
   | base64 -d | head -c 32 | base64 -w0 > tmkms/secrets/consensus.key
 chmod 600 tmkms/secrets/consensus.key

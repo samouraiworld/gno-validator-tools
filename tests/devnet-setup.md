@@ -69,10 +69,11 @@ cp config.toml validator/
 ## 4. Initialize Node Secrets
 
 ```bash
+# gno >= v1.9.0: pin ed25519 (older binaries reject the flag; drop it there)
 cd sentry
-gnoland secrets init 
+gnoland secrets init -validator-key-type ed25519
 cd validator 
-gnoland secrets init 
+gnoland secrets init -validator-key-type ed25519
 ```
 
 ---

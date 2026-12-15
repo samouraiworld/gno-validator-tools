@@ -10,8 +10,12 @@ MAX_PEERS=${MAX_PEERS:-"40"}
 INBOUND=${INBOUND:-"40"}
 
 # Safety net: generate secrets only if missing (bootstrap.sh pre-generates them).
+# Pin ed25519 when the binary knows the flag (gno >= v1.9.0 defaults to secp256k1).
 if [ ! -f ./gnoland-data/secrets/priv_validator_key.json ]; then
-  gnoland secrets init
+  case "$(gnoland secrets init -help 2>&1)" in
+    *-validator-key-type*) gnoland secrets init -validator-key-type ed25519 ;;
+    *) gnoland secrets init ;;
+  esac
 fi
 
 mkdir -p ./gnoland-data/config

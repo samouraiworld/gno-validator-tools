@@ -11,9 +11,13 @@ SEEDS=${SEEDS:-""}
 MAX_PEERS=${MAX_PEERS:-"40"}
 INBOUND=${INBOUND:-"40"}
 
-# Generate node secrets (node_key) if missing.
+# Generate node secrets (node_key) if missing. This node never signs; the
+# ed25519 pin (gno >= v1.9.0) only keeps its keys like every other node's.
 if [ ! -f ./gnoland-data/secrets/node_key.json ]; then
-  gnoland secrets init
+  case "$(gnoland secrets init -help 2>&1)" in
+    *-validator-key-type*) gnoland secrets init -validator-key-type ed25519 ;;
+    *) gnoland secrets init ;;
+  esac
 fi
 
 
