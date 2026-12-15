@@ -34,7 +34,10 @@ ssh root@<node-ip>
 mkdir -p /root/<gno_dir>          # e.g. /root/gnoland1
 cd /root/<gno_dir>
 # For validator-sentry-tmkms, do this separately in ./sentry/ and ./validator/
-gnoland secrets init
+# gno >= v1.9.0: pin ed25519 (the default is secp256k1, which tmkms cannot sign
+# and gnoland-1 / onyx-1 do not accept). Older binaries reject the flag and
+# only generate ed25519: run plain `gnoland secrets init` there.
+gnoland secrets init -validator-key-type ed25519
 gnoland secrets get                # note node_id, p2p_address, validator_address
 ```
 

@@ -10,8 +10,14 @@ MAX_PEERS=${MAX_PEERS:-"40"}
 INBOUND=${INBOUND:-"40"}
 
 # Safety net: generate secrets only if missing (bootstrap.sh pre-generates them).
+# gno >= v1.9.0 defaults the validator key to secp256k1, which tmkms cannot
+# sign and gnoland-1 / onyx-1 do not accept (ed25519 only). Pin ed25519 when
+# the binary knows the flag; older binaries only generate ed25519.
 if [ ! -f ./gnoland-data/secrets/priv_validator_key.json ]; then
-  gnoland secrets init
+  case "$(gnoland secrets init -help 2>&1)" in
+    *-validator-key-type*) gnoland secrets init -validator-key-type ed25519 ;;
+    *) gnoland secrets init ;;
+  esac
 fi
 
 mkdir -p ./gnoland-data/config

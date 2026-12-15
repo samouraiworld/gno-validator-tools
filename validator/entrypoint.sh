@@ -14,8 +14,14 @@ FLUSH_THROTTLE=${FLUSH_THROTTLE:-"10ms"}
 
 # Gen secrets if not exits
 
+# gno >= v1.9.0 defaults the validator key to secp256k1, which tmkms cannot
+# sign and gnoland-1 / onyx-1 do not accept (ed25519 only). Pin ed25519 when
+# the binary knows the flag; older binaries only generate ed25519.
 if [ ! -f ./gnoland-data/secrets/node_key.json ]; then
-  gnoland secrets init
+  case "$(gnoland secrets init -help 2>&1)" in
+    *-validator-key-type*) gnoland secrets init -validator-key-type ed25519 ;;
+    *) gnoland secrets init ;;
+  esac
 fi
 
 # Copy base config

@@ -80,7 +80,9 @@
       Ansible never generates gnoland secrets: run this manually on the
       validator first:
         docker run --rm -v {{ tmkms_node_data_dir }}:/gnoroot/gnoland-data \
-          --entrypoint /usr/bin/gnoland {{ gno_image }} secrets init
+          --entrypoint /usr/bin/gnoland {{ gno_image }} secrets init -validator-key-type ed25519
+      (gno >= v1.9.0 defaults to secp256k1, which tmkms cannot sign; older
+      images do not know the flag and only generate ed25519: drop it there)
       then re-run this playbook.
   when: tmkms_connection_mode == "uds"
 
@@ -134,10 +136,13 @@
 # uds mode reslice: gnoland stores base64 of the 64-byte seed‖pubkey;
 # softsign wants base64 of just the 32-byte seed. Idempotent (creates:) so an
 # existing signing key is never silently changed — remove consensus.key to
-# force a refresh after a deliberate key rotation.
+# force a refresh after a deliberate key rotation. tmkms signs ed25519 only:
+# any other key type fails here instead of being resliced into a wrong seed.
 - name: Reslice consensus key from priv_validator_key.json (uds mode)
   ansible.builtin.shell:
     cmd: >-
+      jq -e '.priv_key["@type"] == "/tm.PrivKeyEd25519"' "{{ tmkms_node_secrets_dir }}/priv_validator_key.json" >/dev/null
+      || { echo "priv_validator_key.json is not an ed25519 key: tmkms cannot sign it" >&2; exit 1; };
       jq -r '.priv_key.value' "{{ tmkms_node_secrets_dir }}/priv_validator_key.json"
       | base64 -d | head -c 32 | base64 -w0 > "{{ tmkms_remote_dir }}/secrets/consensus.key"
     creates: "{{ tmkms_remote_dir }}/secrets/consensus.key"

@@ -24,6 +24,12 @@ NODES=(validator sentry)
 echo "    images: GNO_IMAGE=$GNO_IMAGE  GNO_CONTRIBS_IMAGE=$GNO_CONTRIBS_IMAGE  chain=$CHAIN_ID"
 
 echo "==> [1/5] Generating node secrets (validator + sentry)"
+# gno >= v1.9.0 defaults the validator key to secp256k1, which tmkms cannot
+# sign and gnoland-1 / onyx-1 do not accept (ed25519 only). Pin ed25519 when
+# the image knows the flag; older images only generate ed25519.
+KEY_TYPE_ARGS=()
+init_help="$(docker run --rm --entrypoint /usr/bin/gnoland "$GNO_IMAGE" secrets init -help 2>&1 || true)"
+case "$init_help" in *-validator-key-type*) KEY_TYPE_ARGS=(-validator-key-type ed25519) ;; esac
 for n in "${NODES[@]}"; do
   mkdir -p "$n/gnoland-data/secrets"
   if [ -f "$n/gnoland-data/secrets/priv_validator_key.json" ]; then
@@ -31,7 +37,7 @@ for n in "${NODES[@]}"; do
     printf '{"height":"0","round":"0","step":0}\n' > "$n/gnoland-data/secrets/priv_validator_state.json"
   else
     docker run --rm --user "$DOCKER_USER" --entrypoint /usr/bin/gnoland \
-      -v "$PWD/$n/gnoland-data:/gnoroot/gnoland-data" "$GNO_IMAGE" secrets init
+      -v "$PWD/$n/gnoland-data:/gnoroot/gnoland-data" "$GNO_IMAGE" secrets init ${KEY_TYPE_ARGS[@]+"${KEY_TYPE_ARGS[@]}"}
   fi
 done
 
@@ -83,6 +89,13 @@ fi
 for n in "${NODES[@]}"; do cp genesis.json "$n/genesis.json"; done
 
 mkdir -p tmkms-share
+# tmkms signs ed25519 only: refuse any other key type rather than reslice it
+# into a wrong ed25519 seed (older builds store a flat ed25519 string).
+if ! jq -e '(.priv_key|type)=="string" or .priv_key["@type"]=="/tm.PrivKeyEd25519"' \
+    validator/gnoland-data/secrets/priv_validator_key.json >/dev/null; then
+  echo "ERROR: validator priv_validator_key.json is not ed25519; tmkms cannot sign it" >&2
+  exit 1
+fi
 priv_b64 validator/gnoland-data/secrets/priv_validator_key.json \
   | base64 -d | head -c 32 | base64 -w0 > tmkms-share/consensus.key
 echo "$VAL_PEERID_HEX" > tmkms-share/validator-peerid-hex.txt

@@ -86,7 +86,8 @@ What the role does (`roles/tmkms/tasks/main.yml`, idempotent, safe to re-run,
 never generates gnoland secrets): assert `tmkms_chain_id`, install `jq`,
 create `tmkms/{,secrets,run}`, assert `priv_validator_key.json` already
 exists (fails with a clear message otherwise — run `gnoland secrets init`
-manually first), build `tmkms:local` from `files/Dockerfile` (or use a
+manually first; with gno >= v1.9.0 add `-validator-key-type ed25519`, as the
+default secp256k1 key cannot be signed by tmkms), build `tmkms:local` from `files/Dockerfile` (or use a
 pre-pushed image if `tmkms_build_image: false`), render `tmkms.toml`, reslice
 the 32-byte seed out of `priv_validator_key.json` into `secrets/consensus.key`
 (`creates:` guarded — never silently overwritten), generate
@@ -115,7 +116,8 @@ runs on the **dedicated signer host** (not the validator), which needs
    one the role runs on):
 
    ```bash
-   # on the validator host
+   # on the validator host; tmkms signs ed25519 only, so check the type first
+   jq -e '.priv_key["@type"] == "/tm.PrivKeyEd25519"' gnoland-data/secrets/priv_validator_key.json
    jq -r '.priv_key.value' gnoland-data/secrets/priv_validator_key.json \
      | base64 -d | head -c 32 | base64 -w0 > consensus.key
    scp consensus.key <signer-host>:/root/<gno_dir>/tmkms/secrets/consensus.key
@@ -408,6 +410,8 @@ occurrences by hand and reslice:
 sed -i "s/\"<oldchain>\"/\"${NEW_CHAIN}\"/g" tmkms/tmkms.toml
 grep -c "${NEW_CHAIN}" tmkms/tmkms.toml    # must print 3
 
+jq -e '.priv_key["@type"] == "/tm.PrivKeyEd25519"' \
+  validator/gnoland-data/secrets/priv_validator_key.json   # must print true
 jq -r '.priv_key.value' validator/gnoland-data/secrets/priv_validator_key.json \
   | base64 -d | head -c 32 | base64 -w0 > tmkms/secrets/consensus.key
 chmod 600 tmkms/secrets/consensus.key
