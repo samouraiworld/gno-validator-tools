@@ -117,9 +117,11 @@ runs on the **dedicated signer host** (not the validator), which needs
 
    ```bash
    # on the validator host; tmkms signs ed25519 only, so check the type first
-   jq -e '.priv_key["@type"] == "/tm.PrivKeyEd25519"' gnoland-data/secrets/priv_validator_key.json >/dev/null &&
+   # stop here if this prints "not ed25519": tmkms cannot sign that key
+   jq -e '.priv_key["@type"] == "/tm.PrivKeyEd25519"' gnoland-data/secrets/priv_validator_key.json >/dev/null \
+     || { echo "not ed25519" >&2; false; } &&
    jq -r '.priv_key.value' gnoland-data/secrets/priv_validator_key.json \
-     | base64 -d | head -c 32 | base64 -w0 > consensus.key
+     | base64 -d | head -c 32 | base64 -w0 > consensus.key &&
    scp consensus.key <signer-host>:/root/<gno_dir>/tmkms/secrets/consensus.key
    ```
 
@@ -413,7 +415,8 @@ sed -i "s/\"<oldchain>\"/\"${NEW_CHAIN}\"/g" tmkms/tmkms.toml
 grep -c "${NEW_CHAIN}" tmkms/tmkms.toml    # must print 3
 
 jq -e '.priv_key["@type"] == "/tm.PrivKeyEd25519"' \
-  validator/gnoland-data/secrets/priv_validator_key.json >/dev/null &&
+  validator/gnoland-data/secrets/priv_validator_key.json >/dev/null \
+  || { echo "not ed25519: stop, tmkms cannot sign that key" >&2; false; } &&
 jq -r '.priv_key.value' validator/gnoland-data/secrets/priv_validator_key.json \
   | base64 -d | head -c 32 | base64 -w0 > tmkms/secrets/consensus.key
 chmod 600 tmkms/secrets/consensus.key

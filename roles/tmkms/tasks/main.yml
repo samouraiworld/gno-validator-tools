@@ -161,9 +161,10 @@
       umask 077
       out="{{ tmkms_remote_dir }}/secrets/consensus.key"
       tmp="$out.tmp"
+      trap 'rm -f "$tmp"' EXIT
       jq -r '.priv_key.value' "{{ tmkms_node_secrets_dir }}/priv_validator_key.json" \
         | base64 -d | head -c 32 | base64 -w0 > "$tmp"
-      [ "$(base64 -d "$tmp" | wc -c)" -eq 32 ] || { rm -f "$tmp"; echo "reslice produced no 32-byte seed" >&2; exit 1; }
+      [ "$(base64 -d "$tmp" | wc -c)" -eq 32 ] || { echo "reslice produced no 32-byte seed" >&2; exit 1; }
       mv "$tmp" "$out"
     executable: /bin/bash
     creates: "{{ tmkms_remote_dir }}/secrets/consensus.key"

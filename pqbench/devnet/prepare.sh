@@ -36,7 +36,7 @@ git -C "$ROOT" archive HEAD devnet | tar -C "$DEST" -xf - --strip-components=1
 
 # No fuzz: if devnet/ changed under the patched lines, stop instead of guessing.
 if ! patch -d "$DEST" -p1 -F 0 --dry-run -s -f <"$HERE/devnet.patch" >/dev/null; then
-  die "devnet.patch does not apply on this devnet/; it was made against devnet/ of gno-validator-tools main 098b645"
+  die "devnet.patch does not apply on this devnet/; regenerate it against the current devnet/ (last made after the ed25519 validator key pin for gno v1.9.0)"
 fi
 patch -d "$DEST" -p1 -F 0 -s -f --no-backup-if-mismatch <"$HERE/devnet.patch"
 
