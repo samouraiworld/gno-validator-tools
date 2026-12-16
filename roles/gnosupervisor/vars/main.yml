@@ -66,3 +66,78 @@ _gnosupervisor_unpark_cmd: |
     systemctl enable --now gno-autoheal-check.timer
   fi
   rm -f "$MARKER"
+
+# Reads a file of the node's data dir, which gnoland (root in its container)
+# can change at any time: no link below the data dir (each component opened
+# with O_NOFOLLOW), never a FIFO or a device, never more than 1 MiB, and the
+# data dir and the file's parent must exist. Prints
+# {"exists": bool, "content": base64}; any other case exits non-zero.
+# argv: data dir, path relative to it.
+_gnosupervisor_read_py: |
+  import base64, json, os, stat, sys
+  base, rel = sys.argv[1], sys.argv[2]
+  p = os.path.join(base, rel)
+  parts = rel.split("/")
+  d = os.open(base, os.O_RDONLY | os.O_DIRECTORY)
+  for c in parts[:-1]:
+      d = os.open(c, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=d)
+  try:
+      fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=d)
+  except FileNotFoundError:
+      print(json.dumps({"exists": False, "content": ""})); sys.exit(0)
+  st = os.fstat(fd)
+  if not stat.S_ISREG(st.st_mode):
+      sys.exit(p + ": not a regular file")
+  with os.fdopen(fd, "rb") as f:
+      b = f.read(1048577)
+  if len(b) > 1048576:
+      sys.exit(p + ": over 1 MiB")
+  print(json.dumps({"exists": True, "content": base64.b64encode(b).decode()}))
+
+# Says whether a config.toml (read with _gnosupervisor_read_py, content on
+# stdin as base64) sets a remote signer: gnokms
+# (consensus.priv_validator.remote_signer.server_address) or the tmkms fork
+# (consensus.priv_validator.tmkms_listener.listen_addr). Parsed with tomllib
+# (Python 3.11+); older Pythons fall back to a line scan that accepts any
+# spelling of the table header and of the value, and exits non-zero on an
+# inline table or a multi-line value it cannot read. Prints "signer" or
+# "none"; a file tomllib cannot parse exits non-zero.
+_gnosupervisor_signer_py: |
+  import base64, re, sys
+  t = base64.b64decode(sys.stdin.read()).decode("utf-8")
+  try:
+      import tomllib
+  except ImportError:
+      tomllib = None
+  if tomllib is not None:
+      c = tomllib.loads(t)
+      pv = (c.get("consensus") or {}).get("priv_validator") or {}
+      rs = (pv.get("remote_signer") or {}).get("server_address") or ""
+      tl = (pv.get("tmkms_listener") or {}).get("listen_addr") or ""
+      print("signer" if str(rs).strip() or str(tl).strip() else "none")
+      sys.exit(0)
+  sec = ""
+  for line in t.splitlines():
+      s = line.split("#", 1)[0].strip()
+      if re.search(r"remote_signer|tmkms_listener|priv_validator", s) and ("{" in s or s.endswith(("[", "=", '"""', "'''"))):
+          sys.exit("config.toml: a form the line scan cannot read; install Python 3.11+ (tomllib)")
+      h = re.match(r"^\[\s*([^\]]*?)\s*\]$", s)
+      if h:
+          sec = re.sub(r'["\'\s]', "", h.group(1)); continue
+      m = re.match(r'^([A-Za-z0-9_."\'-]+)\s*=\s*(.*)$', s)
+      if not m:
+          continue
+      key = sec + "." + re.sub(r'["\'\s]', "", m.group(1))
+      val = m.group(2).strip()
+      if key.endswith(("priv_validator.remote_signer.server_address", "priv_validator.tmkms_listener.listen_addr")) \
+         and val not in ('""', "''"):
+          print("signer"); sys.exit(0)
+      if key.endswith(("priv_validator.remote_signer", "priv_validator.tmkms_listener")) \
+         and re.search(r"(server_address|listen_addr)\s*=\s*(\"[^\"]|'[^'])", val):
+          print("signer"); sys.exit(0)
+  print("none")
+
+# The host's Python, for the readers above.
+_gnosupervisor_python: >-
+  {{ ansible_facts.python.executable
+     | default(ansible_facts.discovered_interpreter_python | default('/usr/bin/python3', true), true) }}

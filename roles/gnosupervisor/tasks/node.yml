@@ -9,6 +9,7 @@
                        or (gnosupervisor_node.dir | default('') ~ '/gnoland-data'),
            'node_name': gnosupervisor_node.node_name | default('', true)
                         or (inventory_hostname ~ '-' ~ gnosupervisor_node.service | default('')),
+           'version_check_user': _gnosupervisor_check_users[_gnosupervisor_node_index],
            'cache_dir': gnosupervisor_cache_root ~ '/'
                         ~ (gnosupervisor_node.dir | default('') | hash('sha1'))[:12] ~ '-'
                         ~ gnosupervisor_node.service | default('')
@@ -41,6 +42,24 @@
       - _gnosupervisor_n.extra_args | map('string')
           | select('match', '^--?(heal|stuck-after|max-restarts-per-hour|trusted-peers|prepare-only|snapshot-restore|snapshot-source)')
           | list | length == 0
+      # Only these flags, each one argument --name=value: a flag without its
+      # value would take the next argument (the "--" before gnoland's flags)
+      # as its value. The role sets every other flag, among them the ones
+      # that weaken the release check sandbox (--version-check-same-user,
+      # --version-check-without-landlock) or point it at files gnoland can
+      # write (--release-policy). No '$': compose would interpolate it.
+      - _gnosupervisor_n.extra_args | map('string')
+          | reject('match', '^--(platform|registry|max-restarts|poll-interval|halt-confirm-after|restore-after'
+                            ~ '|max-restores-per-day|restore-confirm-after|backups-keep|min-free-after-restore'
+                            ~ '|continue-after-halt|max-plausible-gap|max-restore-regression|snapshot-expand-ratio)=[A-Za-z0-9._:/@-]+\Z')
+          | list | length == 0
+      # Never root, never nobody (other processes share it), never in
+      # systemd's dynamic user range, within uid_t.
+      - _gnosupervisor_n.version_check_user | string is match('^[1-9][0-9]{0,9}:[1-9][0-9]{0,9}\Z')
+      - (_gnosupervisor_n.version_check_user | string).split(':') | map('int') | select('equalto', 65534) | list | length == 0
+      - (_gnosupervisor_n.version_check_user | string).split(':') | map('int') | select('gt', 4294967294) | list | length == 0
+      - (_gnosupervisor_n.version_check_user | string).split(':') | map('int')
+          | select('ge', 61184) | select('le', 65519) | list | length == 0
       - _gnosupervisor_n.node_name is match('^[A-Za-z0-9._-]+$')
       - _gnosupervisor_n.trusted_peers is match('^[A-Za-z0-9,]*$')
       # gnosupervisor run: --stuck-after at least 1m, --max-restarts-per-hour at least 1.
@@ -58,7 +77,14 @@
       boolean prepare_only/heal/snapshot_restore (heal and absent need
       gnosupervisor_recreate: true; snapshot_restore only on a sentry with
       heal), snapshot_source as an https:// URL (host, port, path only), no heal
-      setting in extra_args, metrics_bind as 127.0.0.1:<port>, stuck_after of 1m or more,
+      setting in extra_args (only --platform, --registry, --max-restarts,
+      --poll-interval, --halt-confirm-after, --restore-after,
+      --max-restores-per-day, --restore-confirm-after, --backups-keep,
+      --min-free-after-restore, --continue-after-halt, --max-plausible-gap,
+      --max-restore-regression, --snapshot-expand-ratio, as
+      --name=value), version_check_user as <uid>:<gid> (not 0, not 65534, not
+      61184-65519, at most 4294967294),
+      metrics_bind as 127.0.0.1:<port>, stuck_after of 1m or more,
       counts of 1 or more, and well-formed node_name and trusted_peers.
 
 - name: Set the node's file paths
@@ -296,15 +322,22 @@
           {{ _gnosupervisor_n.dir }}/.env to the release the node must run,
           then set plain_image_confirmed: true on this node.
 
+    # gnoland can replace the file between the stat and the read: read it
+    # without following a link, as a regular file of at most 1 MiB.
     - name: Read the supervisor's state file
-      ansible.builtin.slurp:
-        src: "{{ _gnosupervisor_n.data_dir }}/gnosupervisor.state"
+      ansible.builtin.command:
+        argv: ["{{ _gnosupervisor_python }}", -I, -c, "{{ _gnosupervisor_read_py }}", "{{ _gnosupervisor_n.data_dir }}", gnosupervisor.state]
       register: _gnosupervisor_state_file
+      changed_when: false
+      check_mode: false
+      failed_when: >-
+        _gnosupervisor_state_file.rc != 0
+        or not (_gnosupervisor_state_file.stdout | from_json).exists
       when: _gnosupervisor_rb_stat.results[1].stat.exists
 
     - name: Refuse a rollback the plain image may not run
       vars:
-        _st: "{{ _gnosupervisor_state_file.content | b64decode | from_json }}"
+        _st: "{{ (_gnosupervisor_state_file.stdout | from_json).content | b64decode | from_json }}"
       ansible.builtin.assert:
         that:
           - _st is mapping
@@ -348,14 +381,19 @@
         label: "{{ item.item }}"
 
     - name: Read the node's config.toml
-      ansible.builtin.slurp:
-        src: "{{ _gnosupervisor_n.data_dir }}/config/config.toml"
+      ansible.builtin.command:
+        argv: ["{{ _gnosupervisor_python }}", -I, -c, "{{ _gnosupervisor_read_py }}", "{{ _gnosupervisor_n.data_dir }}", config/config.toml]
       register: _gnosupervisor_config
+      changed_when: false
+      check_mode: false
+      failed_when: >-
+        _gnosupervisor_config.rc != 0
+        or not (_gnosupervisor_config.stdout | from_json).exists
 
     # The supervisor refuses these too; failing here shows it in --check.
     - name: Assert config.toml is one the supervisor runs
       vars:
-        _toml: "{{ _gnosupervisor_config.content | b64decode }}"
+        _toml: "{{ (_gnosupervisor_config.stdout | from_json).content | b64decode }}"
       ansible.builtin.assert:
         that:
           - _toml is search('(?m)^\s*db_backend\s*=\s*"pebbledb"')
@@ -366,6 +404,161 @@
           {{ _gnosupervisor_n.data_dir }}/config/config.toml must use db_backend = "pebbledb",
           have halt_height = 0 and skip_upgrade_height = 0, and serve RPC on
           TCP port 26657 (the supervisor reads heights and halt params there).
+
+    # --- A node that signs is a validator, whatever its labels say ------------------
+    # role and service are what the inventory says. config.toml says whether
+    # the node waits for a remote signer: gnokms (remote_signer.server_address)
+    # or the tmkms fork (tmkms_listener.listen_addr).
+    - name: Look for a remote signer in config.toml
+      ansible.builtin.command:
+        argv: ["{{ _gnosupervisor_python }}", -I, -c, "{{ _gnosupervisor_signer_py }}"]
+        stdin: "{{ (_gnosupervisor_config.stdout | from_json).content }}"
+      register: _gnosupervisor_signer
+      changed_when: false
+      check_mode: false
+      when: _gnosupervisor_n.role != 'validator'
+
+    - name: Refuse a remote signer on a node that is not a validator
+      ansible.builtin.assert:
+        that:
+          - _gnosupervisor_signer.stdout | trim == 'none'
+        fail_msg: >-
+          {{ _gnosupervisor_n.data_dir }}/config/config.toml sets a remote
+          signer (consensus.priv_validator.remote_signer.server_address or
+          tmkms_listener.listen_addr): this node signs. Declare it as
+          role: validator, service: validator.
+      when: _gnosupervisor_n.role != 'validator'
+
+    # A validator with a local key shows only in its voting power, read from
+    # the node's RPC once it has caught up (the voting power is the one at
+    # the node's own height): the port compose publishes, else the
+    # container's address (127.0.0.1 with network_mode: host). Prints the
+    # address, "unreachable", or "stopped <status>" when the container does
+    # not run (or "stopped none" when there is none).
+    - name: Find the node's RPC
+      ansible.builtin.shell:
+        cmd: >-
+          set -o pipefail;
+          id=$(docker compose ps --all --quiet {{ _gnosupervisor_n.service | quote }}) || exit 1;
+          if [ -z "$id" ]; then echo "stopped none"; exit 0; fi;
+          st=$(docker inspect --format "$STATUS" "$id");
+          case "$st" in running|restarting) ;; *) echo "stopped $st"; exit 0;; esac;
+          a=$(docker port "$id" 26657/tcp 2>/dev/null | grep -E '^[0-9.]+:[0-9]+$' | head -n 1 || true);
+          a=${a/#0.0.0.0:/127.0.0.1:};
+          if [ -z "$a" ] && [ "$(docker inspect --format "$NETMODE" "$id")" = host ]; then a=127.0.0.1:26657; fi;
+          if [ -z "$a" ]; then
+          ip=$(docker inspect --format "$IPS" "$id" | awk '{print $1}');
+          [ -n "$ip" ] && a="$ip:26657"; fi;
+          echo "${a:-unreachable}"
+        chdir: "{{ _gnosupervisor_n.dir }}"
+        executable: /bin/bash
+      environment:
+        STATUS: "{{ '{{' }}.State.Status{{ '}}' }}"
+        NETMODE: "{{ '{{' }}.HostConfig.NetworkMode{{ '}}' }}"
+        IPS: "{{ '{{' }}range .NetworkSettings.Networks{{ '}}' }}{{ '{{' }}.IPAddress{{ '}}' }} {{ '{{' }}end{{ '}}' }}"
+      register: _gnosupervisor_rpc_addr
+      changed_when: false
+      check_mode: false
+      when: _gnosupervisor_n.role != 'validator'
+
+    # Fail closed: a node that does not run cannot show it does not sign.
+    - name: Refuse a node that does not run unless it is confirmed not to sign
+      ansible.builtin.assert:
+        that:
+          - _gnosupervisor_n.not_signing_confirmed | bool
+        fail_msg: >-
+          {{ _gnosupervisor_n.dir }} {{ _gnosupervisor_n.service }}: the container is
+          {{ (_gnosupervisor_rpc_addr.stdout | trim).split(' ')[1] }}, so its voting power
+          cannot be read. Start it and run again, or, if this node holds no
+          validator key, set not_signing_confirmed: true on it.
+      when:
+        - _gnosupervisor_n.role != 'validator'
+        - _gnosupervisor_rpc_addr.stdout | trim is match('^stopped ')
+
+    - name: Read the running node's voting power
+      ansible.builtin.uri:
+        url: "http://{{ _gnosupervisor_rpc_addr.stdout | trim }}/status"
+        return_content: true
+        timeout: 10
+      register: _gnosupervisor_rpc_status
+      retries: 3
+      delay: 5
+      until: _gnosupervisor_rpc_status.status == 200
+      failed_when: false
+      check_mode: false
+      when:
+        - _gnosupervisor_n.role != 'validator'
+        - _gnosupervisor_rpc_addr.stdout | trim is not match('^(stopped |unreachable$)')
+
+    # Fail closed: a running node whose RPC does not answer, or that is still
+    # catching up, cannot show it does not sign.
+    - name: Refuse a node that is not a validator but has voting power
+      vars:
+        _json: "{{ _gnosupervisor_rpc_status.json | default({}, true) }}"
+        _res: "{{ (_json.result | default({}, true)) if _json is mapping else {} }}"
+        _vi: "{{ (_res.validator_info | default({}, true)) if _res is mapping else {} }}"
+        _si: "{{ (_res.sync_info | default({}, true)) if _res is mapping else {} }}"
+        _vp: "{{ (_vi.voting_power | default('unknown') if _vi is mapping else 'unknown') | string }}"
+        _cu: "{{ (_si.catching_up | default('unknown') if _si is mapping else 'unknown') | string | lower }}"
+      ansible.builtin.assert:
+        that:
+          - _vp is not match('^[0-9]+$') or _vp | int == 0
+          - _gnosupervisor_n.not_signing_confirmed | bool
+            or (_gnosupervisor_rpc_status.status | default(0) == 200 and _vp is match('^[0-9]+$') and _cu == 'false')
+        fail_msg: >-
+          {{ _gnosupervisor_n.service }} runs but
+          {{ ('its RPC (' ~ (_gnosupervisor_rpc_addr.stdout | trim) ~ '/status) does not answer'
+              ~ ' or reports no voting power')
+             if _vp is not match('^[0-9]+$')
+             else ('is still catching up (its voting power is the one at its own height): run again once it has caught up'
+                   if _cu != 'false' and _vp | int == 0
+                   else 'has voting power ' ~ _vp ~ ': this node signs. Declare it as role: validator, service: validator') }}{{
+             '' if _vp is match('^[0-9]+$') and _vp | int > 0
+             else '. If this node holds no validator key, not_signing_confirmed: true lets it through' }}.
+      when:
+        - _gnosupervisor_n.role != 'validator'
+        - _gnosupervisor_rpc_addr.stdout | trim is not match('^stopped ')
+
+    # A user or group of the host could signal the check or use up its
+    # process limit (the container shares the host's uids).
+    - name: Look for a host user or group with the release check's uid or gid
+      ansible.builtin.command:
+        argv: [getent, "{{ item.db }}", "{{ item.id }}"]
+      loop:
+        - { db: passwd, id: "{{ (_gnosupervisor_n.version_check_user | string).split(':')[0] }}" }
+        - { db: group, id: "{{ (_gnosupervisor_n.version_check_user | string).split(':')[1] }}" }
+      register: _gnosupervisor_check_ids
+      changed_when: false
+      failed_when: _gnosupervisor_check_ids.rc not in [0, 2]
+      check_mode: false
+
+    # Any process of the host, in a container or not, as that uid or gid:
+    # only this node's own release check may use it, and it runs for
+    # seconds.
+    - name: Look for host processes with the release check's uid or gid
+      ansible.builtin.command:
+        argv: [ps, -e, --no-headers, -o, "ruid=,euid=,rgid=,egid=,pid=,comm="]
+      register: _gnosupervisor_check_procs
+      changed_when: false
+      check_mode: false
+
+    - name: Refuse a release check uid or gid the host uses
+      vars:
+        _ids: "{{ (_gnosupervisor_n.version_check_user | string).split(':') }}"
+        _procs: >-
+          {{ _gnosupervisor_check_procs.stdout_lines
+             | select('match', '^\s*(' ~ _ids[0] ~ '\s+\S+|\S+\s+' ~ _ids[0] ~ '|\S+\s+\S+\s+' ~ _ids[1] ~ '|\S+\s+\S+\s+\S+\s+' ~ _ids[1] ~ ')\s')
+             | list }}
+      ansible.builtin.assert:
+        that:
+          - _gnosupervisor_check_ids.results | selectattr('rc', 'equalto', 0) | list | length == 0
+          - _procs | length == 0
+        fail_msg: >-
+          version_check_user {{ _gnosupervisor_n.version_check_user }}: the host
+          has {{ (_gnosupervisor_check_ids.results | selectattr('rc', 'equalto', 0)
+                  | map(attribute='stdout') | list + _procs | map('trim') | list) | join('; ') }}.
+          Pick a uid and gid no user, group or process of the host has (if the
+          process is this node's own release check, run again).
 
 # =================================================================================
 # Changes, with the snapshot and autoheal timers paused
@@ -585,9 +778,92 @@
 
     - name: Check that docker compose accepts the merged files
       ansible.builtin.command:
-        argv: [docker, compose, config, --quiet]
+        argv: [docker, compose, config, --no-env-resolution, --quiet]
         chdir: "{{ _gnosupervisor_n.dir }}"
       changed_when: false
+      when:
+        - _gnosupervisor_n.state == 'present'
+        - not ansible_check_mode
+
+    # compose prints mount sources resolved: a dir reached through a link is
+    # compared by its real path too.
+    - name: Resolve the node's dir, data dir and cache
+      ansible.builtin.command:
+        argv: [realpath, --canonicalize-existing, --, "{{ _gnosupervisor_n.dir }}", "{{ _gnosupervisor_n.data_dir }}", "{{ _gnosupervisor_n.cache_dir }}"]
+      register: _gnosupervisor_real
+      changed_when: false
+      check_mode: false
+      when:
+        - _gnosupervisor_n.state == 'present'
+        - not ansible_check_mode
+
+    # --no-env-resolution: env_file values (the webhook URL) stay out of the
+    # output; no_log all the same (.env values).
+    - name: Read the merged compose config
+      ansible.builtin.command:
+        argv: [docker, compose, config, --no-env-resolution, --format, json]
+        chdir: "{{ _gnosupervisor_n.dir }}"
+      register: _gnosupervisor_merged
+      changed_when: false
+      no_log: true
+      when:
+        - _gnosupervisor_n.state == 'present'
+        - not ansible_check_mode
+
+    # compose merges docker-compose.yml into the override: lists add up and
+    # keys the override does not set stay. What runs must be what this file
+    # says: only SETUID/SETGID added back, nothing that widens the container.
+    - name: Refuse a docker-compose.yml that widens the supervised container
+      vars:
+        _svc: "{{ (_gnosupervisor_merged.stdout | from_json).services[_gnosupervisor_n.service] }}"
+        _caps: "{{ _svc.cap_add | default([]) | map('upper') | map('regex_replace', '^CAP_', '') | unique | sort }}"
+        _drop: "{{ _svc.cap_drop | default([]) | map('upper') | map('regex_replace', '^CAP_', '') | list }}"
+        _sec: "{{ _svc.security_opt | default([]) | map('string') | list }}"
+        # gnoland runs as root: it can write any root-owned file mounted
+        # read-write. Read-write: the data dir and the release cache only;
+        # read-only: files under the node's dir only.
+        _bad_vols: >-
+          {%- set bad = [] -%}
+          {%- set real = _gnosupervisor_real.stdout_lines -%}
+          {%- set rw_ok = [_gnosupervisor_n.data_dir, _gnosupervisor_n.cache_dir, real[1], real[2]] -%}
+          {%- for v in _svc.volumes | default([]) -%}
+          {%- set src = v.source | default('') | string -%}
+          {%- set ro = v.read_only | default(false) | bool -%}
+          {%- if v.type | default('') != 'bind' or '/..' in src
+                or (not ro and src not in rw_ok)
+                or (ro and not (src.startswith(_gnosupervisor_n.dir ~ '/') or src.startswith(real[0] ~ '/'))) -%}
+          {%- set _ = bad.append((v.type | default('?')) ~ ' ' ~ src ~ ':' ~ (v.target | default('?')) ~ (':ro' if ro else ':rw')) -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {{ bad }}
+        _shared: >-
+          {{ ['pid', 'ipc', 'network_mode', 'cgroup']
+             | select('in', _svc) | map('extract', _svc) | map('string')
+             | select('match', '^(host|service:|container:)') | list }}
+      ansible.builtin.assert:
+        that:
+          - not (_svc.privileged | default(false) | bool)
+          - _caps == ['SETGID', 'SETUID']
+          - "'ALL' in _drop"
+          - "'no-new-privileges:true' in _sec"
+          - _sec | select('search', 'unconfined|seccomp[:=]|apparmor[:=]|label[:=]disable|systempaths') | list | length == 0
+          - _shared | length == 0
+          - _svc.userns_mode | default('') != 'host'
+          - _svc.devices | default([]) | length == 0
+          - _bad_vols | length == 0
+          - _svc.keys() | select('in', ['volumes_from', 'group_add', 'sysctls', 'runtime', 'cgroup_parent', 'device_cgroup_rules']) | list | length == 0
+          - _svc.pids_limit | default(0) | int == gnosupervisor_pids_limit | int
+          - _svc.read_only | default(false) | bool
+          - _svc.user | default('') == '0:0'
+        fail_msg: >-
+          {{ _gnosupervisor_n.dir }}/docker-compose.yml widens the {{ _gnosupervisor_n.service }}
+          container once merged with the override (privileged, capabilities
+          {{ _caps }}, cap_drop {{ _drop }}, security_opt {{ _sec }}, shared
+          namespaces {{ _shared }}, devices, volumes_from, group_add, sysctls,
+          runtime, cgroup_parent, mounts {{ _bad_vols }} (read-write: the data
+          dir and the cache only; read-only: files under the node's dir), or a
+          different pids_limit, read_only or user). Remove that setting from
+          the service in docker-compose.yml.
       when:
         - _gnosupervisor_n.state == 'present'
         - not ansible_check_mode
@@ -643,25 +919,39 @@
         - _gnosupervisor_live_state_stat.stat.exists
 
     - name: Read the supervisor's state file
-      ansible.builtin.slurp:
-        src: "{{ _gnosupervisor_n.data_dir }}/gnosupervisor.state"
+      ansible.builtin.command:
+        argv: ["{{ _gnosupervisor_python }}", -I, -c, "{{ _gnosupervisor_read_py }}", "{{ _gnosupervisor_n.data_dir }}", gnosupervisor.state]
       register: _gnosupervisor_live_state
+      changed_when: false
+      check_mode: false
+      failed_when: >-
+        _gnosupervisor_live_state.rc != 0
+        or not (_gnosupervisor_live_state.stdout | from_json).exists
       when:
         - _gnosupervisor_up_tried | bool
         - _gnosupervisor_live_state_stat.stat.exists
 
+    # A rollback (an override was there at the start) repeats here the checks
+    # made at the start of the run: the supervisor may have recorded a switch,
+    # a halt or a stop since. The plain node left after a rollback ignores the
+    # state file: a rerun does not check it.
     - name: Refuse a change during a switch or a restore
       vars:
-        _st: "{{ _gnosupervisor_live_state.content | b64decode | from_json }}"
+        _st: "{{ (_gnosupervisor_live_state.stdout | from_json).content | b64decode | from_json }}"
       ansible.builtin.assert:
         that:
           - _st is mapping
           - _st.restoring is not defined
           - _st.switching is not defined
+          - _gnosupervisor_n.state == 'present' or not _gnosupervisor_override_stat.stat.exists
+            or _gnosupervisor_n.plain_image_confirmed | bool
+            or (_st.switches | default([]) | length == 0 and _st.pending is not defined and _st.stopped is not defined)
         fail_msg: >-
           {{ _gnosupervisor_n.data_dir }}/gnosupervisor.state records a switch
-          or a restore in progress: run again once it is over
-          (gnosupervisor status).
+          or a restore in progress (run again once it is over: gnosupervisor
+          status){{ '' if _gnosupervisor_n.state == 'present' else
+          ', or, since the start of this rollback, a live switch, a pending halt'
+          ~ ' or a stop the operator lifts (see the rollback check above)' }}.
       when:
         - _gnosupervisor_up_tried | bool
         - _gnosupervisor_live_state_stat.stat.exists
@@ -678,20 +968,35 @@
       when: _gnosupervisor_up_tried | bool
 
     # --- The supervisor must really run before anything depends on it ----------------
-    # Prints: status restarts image args / "starting gnoland" lines since the
-    # container's last start / seconds since that start. After a recreate: no
-    # restart and "starting gnoland" logged. A container left alone (a rerun)
-    # must run the supervisor image with --heal as asked and have stayed up
-    # 30 s: a crash loop fails, a Docker restart or log rotation does not.
+    # Prints: status restarts image args / "starting gnoland" lines, "release
+    # check sandbox ready" lines (with Landlock, as another user) and release
+    # check errors since the container's last start, counted in one pass over
+    # the log / seconds since that start / seconds from that start to the
+    # first log line still there. After a recreate: no restart,
+    # "starting gnoland" and "release check sandbox ready" logged. A
+    # container left alone (a rerun) must run the supervisor image with
+    # --heal as asked and have stayed up 30 s (a crash loop fails, a Docker
+    # restart does not), and have logged "release check sandbox ready" unless
+    # its first lines rotated out (its first line since the start is more
+    # than 60 s after it: a warning then). Without that
+    # line the node runs but every release is refused at the next halt
+    # (halt-not-ready). An error line ends the wait at once.
     - name: Wait for the supervisor to start gnoland
       ansible.builtin.shell:
         cmd: >-
-          set -o pipefail;
+          set -o pipefail; OUT=$(mktemp); trap 'rm -f "$OUT"' EXIT;
           id=$(docker compose ps --all --quiet {{ _gnosupervisor_n.service | quote }}) && [ -n "$id" ] &&
           started=$(docker inspect --format "$STARTED" "$id") &&
           docker inspect --format "$FMT" "$id" &&
-          (docker logs --since "$started" "$id" 2>&1 | grep -c '"msg":"starting gnoland"' || true) &&
-          echo $(( $(date +%s) - $(date -d "$started" +%s) ))
+          docker logs --timestamps --since "$started" "$id" 2>&1 | awk -v started="$started" '
+          NR == 1 { first = $1 }
+          /"msg":"starting gnoland"/ { a++ }
+          /"msg":"release check sandbox ready"/ && /"same_user":false/ && /"landlock":true/ { b++ }
+          /"msg":"the release check cannot run/ { c++ }
+          END { print a + 0; print b + 0; print c + 0; print (first == "" ? started : first) }' > "$OUT" &&
+          head -n 3 "$OUT" &&
+          echo $(( $(date +%s) - $(date -d "$started" +%s) )) &&
+          echo $(( $(date -d "$(sed -n 4p "$OUT")" +%s) - $(date -d "$started" +%s) ))
         chdir: "{{ _gnosupervisor_n.dir }}"
         executable: /bin/bash
       environment:
@@ -705,20 +1010,52 @@
       delay: 5
       until: >-
         _gnosupervisor_ready.rc == 0
-        and _gnosupervisor_ready.stdout_lines | length == 3
-        and (_gnosupervisor_ready.stdout_lines[0].split(' ') | length) >= 4
-        and _gnosupervisor_ready.stdout_lines[0].split(' ')[0] == 'running'
-        and _gnosupervisor_ready.stdout_lines[0].split(' ')[2] == _gnosupervisor_image_ref
-        and ('"--heal"' in _gnosupervisor_ready.stdout_lines[0]) == (_gnosupervisor_n.heal | bool)
-        and (_gnosupervisor_ready.stdout_lines[2] | int >= 30
-             if _gnosupervisor_up is not changed
-             else (_gnosupervisor_ready.stdout_lines[0].split(' ')[1] == '0'
-                   and _gnosupervisor_ready.stdout_lines[1] | int > 0))
+        and _gnosupervisor_ready.stdout_lines | length == 6
+        and (_gnosupervisor_ready.stdout_lines[3] | int > 0
+             or ((_gnosupervisor_ready.stdout_lines[0].split(' ') | length) >= 4
+                 and _gnosupervisor_ready.stdout_lines[0].split(' ')[0] == 'running'
+                 and _gnosupervisor_ready.stdout_lines[0].split(' ')[2] == _gnosupervisor_image_ref
+                 and ('"--heal"' in _gnosupervisor_ready.stdout_lines[0]) == (_gnosupervisor_n.heal | bool)
+                 and (_gnosupervisor_ready.stdout_lines[4] | int >= 30
+                      and (_gnosupervisor_ready.stdout_lines[2] | int > 0
+                           or _gnosupervisor_ready.stdout_lines[5] | int > 60)
+                      if _gnosupervisor_up is not changed
+                      else (_gnosupervisor_ready.stdout_lines[0].split(' ')[1] == '0'
+                            and _gnosupervisor_ready.stdout_lines[1] | int > 0
+                            and _gnosupervisor_ready.stdout_lines[2] | int > 0))))
       when:
         - _gnosupervisor_n.state == 'present'
         - not ansible_check_mode
         - _gnosupervisor_was_running | bool
-        - _gnosupervisor_up is changed or _gnosupervisor_timer_off | bool
+        - gnosupervisor_recreate | bool
+
+    - name: Refuse a supervisor whose release check cannot run
+      ansible.builtin.assert:
+        that:
+          - _gnosupervisor_ready.stdout_lines[3] | int == 0
+          - _gnosupervisor_ready.stdout_lines[2] | int > 0
+            or (_gnosupervisor_up is not changed and _gnosupervisor_ready.stdout_lines[5] | int > 60)
+        fail_msg: >-
+          The supervisor did not log "release check sandbox ready" (with
+          Landlock, as version_check_user) since its last start{{ ' but an
+          error: the release check cannot run'
+          if _gnosupervisor_ready.stdout_lines[3] | int > 0 else '' }}. The node
+          would run, but every release would be refused at the next halt.
+          Check docker compose logs {{ _gnosupervisor_n.service }} (host
+          prerequisites: Landlock, Docker seccomp; CAP_SETUID/CAP_SETGID).
+      when: _gnosupervisor_ready is not skipped
+
+    - name: Say that the release check could not be confirmed (log rotated)
+      ansible.builtin.debug:
+        msg: >-
+          WARNING: {{ _gnosupervisor_n.dir }} {{ _gnosupervisor_n.service }}: the
+          container's first log lines rotated out, so "release check sandbox
+          ready" could not be read. To confirm it, recreate the container
+          (docker compose up -d --no-deps --force-recreate {{ _gnosupervisor_n.service }})
+          and run again.
+      when:
+        - _gnosupervisor_ready is not skipped
+        - _gnosupervisor_ready.stdout_lines[2] | int == 0
 
     - name: Note that the ledger copy may be removed
       ansible.builtin.set_fact:
@@ -794,15 +1131,41 @@
         - not _gnosupervisor_ledger_stat.stat.exists
 
     # The new supervisor may have started a switch or a restore since the
-    # check before the recreate: then the container is left as it is.
+    # check before the recreate: then the container is left as it is. Only a
+    # positive answer lets the rescue recreate it: "free" (no state file in
+    # an existing data dir, or a small regular JSON file with no switch,
+    # restore, live switch, pending halt or stop), or "switched" (a live
+    # switch, a pending halt or a stop) when the previous files run the
+    # supervisor too or the plain image is confirmed: the plain image may not
+    # run past a halt. A link, an unreadable or unparsable file, a missing
+    # data dir or any error leaves it as it is.
     - name: Look for a switch or a restore in progress
-      ansible.builtin.shell:
-        cmd: >-
-          set -o pipefail;
-          f={{ (_gnosupervisor_n.data_dir ~ '/gnosupervisor.state') | quote }};
-          if [ -f "$f" ] && [ ! -L "$f" ] && grep -Eq '"(restoring|switching)"[[:space:]]*:' "$f";
-          then echo busy; fi
-        executable: /bin/bash
+      ansible.builtin.command:
+        argv:
+          - "{{ _gnosupervisor_python }}"
+          - -I
+          - -c
+          - |
+            import base64, json, subprocess, sys
+            r = subprocess.run([sys.executable, "-I", "-c", sys.argv[1], sys.argv[2], sys.argv[3]],
+                               capture_output=True, text=True)
+            if r.returncode != 0:
+                sys.exit(r.stderr.strip() or "cannot read")
+            out = json.loads(r.stdout)
+            if not out["exists"]:
+                print("free"); sys.exit(0)
+            d = json.loads(base64.b64decode(out["content"]))
+            if not isinstance(d, dict):
+                sys.exit("not a JSON object")
+            if "restoring" in d or "switching" in d:
+                print("busy")
+            elif d.get("switches") or "pending" in d or "stopped" in d:
+                print("switched")
+            else:
+                print("free")
+          - "{{ _gnosupervisor_read_py }}"
+          - "{{ _gnosupervisor_n.data_dir }}"
+          - gnosupervisor.state
       register: _gnosupervisor_rescue_busy
       changed_when: false
       failed_when: false
@@ -825,7 +1188,10 @@
         - _gnosupervisor_up_tried | bool or _gnosupervisor_was_running | bool
         - gnosupervisor_recreate | bool
         - not ansible_check_mode
-        - _gnosupervisor_rescue_busy.stdout | default('') | trim != 'busy'
+        - _gnosupervisor_rescue_busy.rc | default(1) == 0
+        - _gnosupervisor_rescue_busy.stdout | default('') | trim == 'free'
+          or (_gnosupervisor_rescue_busy.stdout | default('') | trim == 'switched'
+              and (_gnosupervisor_override_stat.stat.exists or _gnosupervisor_n.plain_image_confirmed | bool))
 
     # What the container really runs now decides, not the override file: if it
     # runs the supervisor with --heal and the timer heals this node, the units
@@ -903,7 +1269,16 @@
               ~ (' and the container brought back to them)' if _gnosupervisor_rescue_up is not skipped
                  else ('; the container was left as it is: a switch or a restore runs; run again once it is over)'
                        if _gnosupervisor_rescue_busy.stdout | default('') | trim == 'busy'
-                       else '; the container was not touched)')))
+                       else ('; the container was left as it is: the supervisor recorded a live switch, a pending'
+                             ~ ' halt or a stop, which the plain image may not run; set IMAGES= and plain_image_confirmed)'
+                             if (_gnosupervisor_rescue_busy.stdout | default('') | trim == 'switched'
+                                 and _gnosupervisor_rescue_up is skipped)
+                       else ('; the container was left as it is: the state file could not be read ('
+                             ~ (_gnosupervisor_rescue_busy.stderr | default('') | truncate(120)) ~ '); check it, then run again)'
+                             if (_gnosupervisor_rescue_busy.stdout | default('') | trim not in ['free', 'switched']
+                                 and (_gnosupervisor_up_tried | bool or _gnosupervisor_was_running | bool)
+                                 and gnosupervisor_recreate | bool and not ansible_check_mode)
+                             else '; the container was not touched)')))))
              if (_gnosupervisor_rendered | bool or _gnosupervisor_removed | bool or _gnosupervisor_ledger_touched | bool)
              else '(no file was changed)' }}{{
              '' if ansible_check_mode or not _gnosupervisor_heals_this | bool

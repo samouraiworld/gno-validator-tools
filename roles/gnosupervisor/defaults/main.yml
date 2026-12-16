@@ -14,8 +14,11 @@ gnosupervisor_enabled: false
 # No image of the supervisor is published yet: by default the role builds one
 # on the host from this commit of gno-node-supervisor (deploy/Dockerfile, whose
 # base images are pinned by digest), tagged gnosupervisor:<commit>. Pin a full
-# 40-character commit, never a branch.
-gnosupervisor_version: "611372b21526dda453b0826670a590a770516731"
+# 40-character commit, never a branch. 05ef534 runs the release check (the
+# downloaded gnoland's `version`) in a sandbox as a dedicated user: the role
+# gives the container CAP_SETUID/CAP_SETGID for it and waits for the line
+# "release check sandbox ready". Keep both when you switch to a published image.
+gnosupervisor_version: "05ef5342e1cf39285c7cddc560b8fd81b0a625a4"
 gnosupervisor_repo_url: "https://github.com/samouraiworld/gno-node-supervisor.git"
 gnosupervisor_src_dir: "/opt/gno-node-supervisor"
 # A published image instead of a local build: name@sha256:<digest> (a digest
@@ -53,6 +56,12 @@ gnosupervisor_recreate: true
 # safeguards outside this role (see README.md "Not supported yet"). Only for
 # tests on a throwaway host.
 gnosupervisor_allow_unguarded: false
+
+# Task limit of each supervised container (supervisor, gnoland and the release
+# check, whose own limit is 64 threads of its uid). 512 or more: the
+# supervisor's README assumes 512. A test node peaked at 21 tasks; watch
+# pids.current on large hosts.
+gnosupervisor_pids_limit: 512
 
 # Seconds to wait, after a recreate, for the supervisor to run and start
 # gnoland. A first start may download and verify a release: allow for it.
@@ -97,6 +106,26 @@ gnosupervisor_gnoland_args:
 #   allow_validator  must be true for role validator (validator last, see README)
 #   plain_image_confirmed  state absent only: true once .env IMAGES= runs the
 #                  release the supervisor switched to (needed after a live switch)
+#   version_check_user  uid:gid the supervisor runs the release check as
+#                  (--version-check-user). Empty: n:n with n in 61000-61183,
+#                  derived from dir and service (stable when nodes are added or
+#                  reordered; two nodes may collide: then set it on one). One
+#                  uid and one gid per node, never 0, never
+#                  65534 (nobody), below 61184 (systemd's dynamic users), and no
+#                  user, group or process of the host: another process of that
+#                  uid could signal the check or use up its process limit
+#   not_signing_confirmed  true lets a sentry or snapshotter through the signing
+#                  check when its voting power cannot be read (container not
+#                  running, RPC silent, catching up); config.toml is still
+#                  checked and a voting power above 0 is still refused
+#   extra_args     more `gnosupervisor run` flags, each written --name=value, and
+#                  only: --platform, --registry, --max-restarts, --poll-interval,
+#                  --halt-confirm-after, --restore-after, --max-restores-per-day,
+#                  --restore-confirm-after, --backups-keep,
+#                  --min-free-after-restore, --continue-after-halt,
+#                  --max-plausible-gap, --max-restore-regression,
+#                  --snapshot-expand-ratio (value: letters,
+#                  digits and . _ : / @ - only). The role sets the others.
 # Example:
 #   gnosupervisor_nodes:
 #     - { service: snapshotter, dir: /root/gnoland1-snapshotter, role: snapshotter }
@@ -120,4 +149,6 @@ gnosupervisor_node_defaults:
   max_restarts_per_hour: 3
   missed_blocks_alert: 20
   downtime_alert_after: "5m"
+  version_check_user: ""
+  not_signing_confirmed: false
   extra_args: []
