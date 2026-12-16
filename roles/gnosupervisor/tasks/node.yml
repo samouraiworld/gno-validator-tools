@@ -50,7 +50,8 @@
       # write (--release-policy). No '$': compose would interpolate it.
       - _gnosupervisor_n.extra_args | map('string')
           | reject('match', '^--(platform|registry|max-restarts|poll-interval|halt-confirm-after|restore-after'
-                            ~ '|max-restores-per-day|restore-confirm-after|backups-keep|min-free-after-restore)=[A-Za-z0-9._:/@-]+\Z')
+                            ~ '|max-restores-per-day|restore-confirm-after|backups-keep|min-free-after-restore'
+                            ~ '|continue-after-halt|max-plausible-gap|max-restore-regression|snapshot-expand-ratio)=[A-Za-z0-9._:/@-]+\Z')
           | list | length == 0
       # Never root, never nobody (other processes share it), never in
       # systemd's dynamic user range, within uid_t.
@@ -79,7 +80,8 @@
       setting in extra_args (only --platform, --registry, --max-restarts,
       --poll-interval, --halt-confirm-after, --restore-after,
       --max-restores-per-day, --restore-confirm-after, --backups-keep,
-      --min-free-after-restore, as
+      --min-free-after-restore, --continue-after-halt, --max-plausible-gap,
+      --max-restore-regression, --snapshot-expand-ratio, as
       --name=value), version_check_user as <uid>:<gid> (not 0, not 65534, not
       61184-65519, at most 4294967294),
       metrics_bind as 127.0.0.1:<port>, stuck_after of 1m or more,
@@ -500,18 +502,19 @@
         _cu: "{{ (_si.catching_up | default('unknown') if _si is mapping else 'unknown') | string | lower }}"
       ansible.builtin.assert:
         that:
-          - _gnosupervisor_rpc_status.status | default(0) == 200
-          - _vp is match('^[0-9]+$')
-          - _cu == 'false'
-          - _vp | int == 0
+          - _vp is not match('^[0-9]+$') or _vp | int == 0
+          - _gnosupervisor_n.not_signing_confirmed | bool
+            or (_gnosupervisor_rpc_status.status | default(0) == 200 and _vp is match('^[0-9]+$') and _cu == 'false')
         fail_msg: >-
           {{ _gnosupervisor_n.service }} runs but
           {{ ('its RPC (' ~ (_gnosupervisor_rpc_addr.stdout | trim) ~ '/status) does not answer'
               ~ ' or reports no voting power')
              if _vp is not match('^[0-9]+$')
              else ('is still catching up (its voting power is the one at its own height): run again once it has caught up'
-                   if _cu != 'false'
-                   else 'has voting power ' ~ _vp ~ ': this node signs. Declare it as role: validator, service: validator') }}.
+                   if _cu != 'false' and _vp | int == 0
+                   else 'has voting power ' ~ _vp ~ ': this node signs. Declare it as role: validator, service: validator') }}{{
+             '' if _vp is match('^[0-9]+$') and _vp | int > 0
+             else '. If this node holds no validator key, not_signing_confirmed: true lets it through' }}.
       when:
         - _gnosupervisor_n.role != 'validator'
         - _gnosupervisor_rpc_addr.stdout | trim is not match('^stopped ')
@@ -773,9 +776,30 @@
       register: _gnosupervisor_override_result
       when: _gnosupervisor_n.state == 'present'
 
-    # --no-env-resolution: env_file values (the webhook URL) stay out of the
-    # output.
     - name: Check that docker compose accepts the merged files
+      ansible.builtin.command:
+        argv: [docker, compose, config, --no-env-resolution, --quiet]
+        chdir: "{{ _gnosupervisor_n.dir }}"
+      changed_when: false
+      when:
+        - _gnosupervisor_n.state == 'present'
+        - not ansible_check_mode
+
+    # compose prints mount sources resolved: a dir reached through a link is
+    # compared by its real path too.
+    - name: Resolve the node's dir, data dir and cache
+      ansible.builtin.command:
+        argv: [realpath, --canonicalize-existing, --, "{{ _gnosupervisor_n.dir }}", "{{ _gnosupervisor_n.data_dir }}", "{{ _gnosupervisor_n.cache_dir }}"]
+      register: _gnosupervisor_real
+      changed_when: false
+      check_mode: false
+      when:
+        - _gnosupervisor_n.state == 'present'
+        - not ansible_check_mode
+
+    # --no-env-resolution: env_file values (the webhook URL) stay out of the
+    # output; no_log all the same (.env values).
+    - name: Read the merged compose config
       ansible.builtin.command:
         argv: [docker, compose, config, --no-env-resolution, --format, json]
         chdir: "{{ _gnosupervisor_n.dir }}"
@@ -800,12 +824,14 @@
         # read-only: files under the node's dir only.
         _bad_vols: >-
           {%- set bad = [] -%}
+          {%- set real = _gnosupervisor_real.stdout_lines -%}
+          {%- set rw_ok = [_gnosupervisor_n.data_dir, _gnosupervisor_n.cache_dir, real[1], real[2]] -%}
           {%- for v in _svc.volumes | default([]) -%}
           {%- set src = v.source | default('') | string -%}
           {%- set ro = v.read_only | default(false) | bool -%}
           {%- if v.type | default('') != 'bind' or '/..' in src
-                or (not ro and src not in [_gnosupervisor_n.data_dir, _gnosupervisor_n.cache_dir])
-                or (ro and not src.startswith(_gnosupervisor_n.dir ~ '/')) -%}
+                or (not ro and src not in rw_ok)
+                or (ro and not (src.startswith(_gnosupervisor_n.dir ~ '/') or src.startswith(real[0] ~ '/'))) -%}
           {%- set _ = bad.append((v.type | default('?')) ~ ' ' ~ src ~ ':' ~ (v.target | default('?')) ~ (':ro' if ro else ':rw')) -%}
           {%- endif -%}
           {%- endfor -%}

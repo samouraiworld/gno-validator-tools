@@ -114,14 +114,17 @@ gnosupervisor_gnoland_args:
 #                  65534 (nobody), below 61184 (systemd's dynamic users), and no
 #                  user, group or process of the host: another process of that
 #                  uid could signal the check or use up its process limit
-#   not_signing_confirmed  true lets a sentry or snapshotter whose container
-#                  does not run through the signing check: its voting power
-#                  cannot be read then (config.toml is still checked)
+#   not_signing_confirmed  true lets a sentry or snapshotter through the signing
+#                  check when its voting power cannot be read (container not
+#                  running, RPC silent, catching up); config.toml is still
+#                  checked and a voting power above 0 is still refused
 #   extra_args     more `gnosupervisor run` flags, each written --name=value, and
 #                  only: --platform, --registry, --max-restarts, --poll-interval,
 #                  --halt-confirm-after, --restore-after, --max-restores-per-day,
 #                  --restore-confirm-after, --backups-keep,
-#                  --min-free-after-restore (value: letters,
+#                  --min-free-after-restore, --continue-after-halt,
+#                  --max-plausible-gap, --max-restore-regression,
+#                  --snapshot-expand-ratio (value: letters,
 #                  digits and . _ : / @ - only). The role sets the others.
 # Example:
 #   gnosupervisor_nodes:

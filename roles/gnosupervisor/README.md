@@ -47,8 +47,9 @@ Per host (`gnosupervisor_enabled: true` and `gnosupervisor_nodes`):
      RPC `/status` reports a voting power above 0 (a validator with a local
      key). The voting power counts only once the node has caught up: a node
      still catching up is refused (run again later), and so is a running node
-     whose RPC does not answer. A node whose container does not run is
-     refused unless it has `not_signing_confirmed: true`. A refusal stops the
+     whose RPC does not answer. A node whose container does not run, or whose
+     RPC does not answer or is catching up, is refused unless it has
+     `not_signing_confirmed: true`; a voting power above 0 is always refused. A refusal stops the
      run for the whole host: set `state: absent` or fix that node first;
    - refuses a `version_check_user` uid or gid that a user, a group or a
      process of the host has (`getent`, `ps`);
@@ -229,7 +230,7 @@ Keys of a `gnosupervisor_nodes` entry:
 | `allow_validator` | `false` | must be `true` for `role: validator` (not supported yet) |
 | `version_check_user` | `n:n`, n in 61000-61183 from dir and service | `uid:gid` of the release check, one per node; never 0, 65534 or 61184-65519, no host user, group or process |
 | `not_signing_confirmed` | `false` | a sentry or snapshotter whose container does not run: `true` once you know it holds no validator key |
-| `extra_args` | `[]` | more `gnosupervisor run` flags, each `--name=value`, only `--platform`, `--registry`, `--max-restarts`, `--poll-interval`, `--halt-confirm-after`, `--restore-after`, `--max-restores-per-day`, `--restore-confirm-after`, `--backups-keep`, `--min-free-after-restore` |
+| `extra_args` | `[]` | more `gnosupervisor run` flags, each `--name=value`, only `--platform`, `--registry`, `--max-restarts`, `--poll-interval`, `--halt-confirm-after`, `--restore-after`, `--max-restores-per-day`, `--restore-confirm-after`, `--backups-keep`, `--min-free-after-restore`, `--continue-after-halt`, `--max-plausible-gap`, `--max-restore-regression`, `--snapshot-expand-ratio` (not `--stop-timeout`: `stop_grace_period` is 75 s) |
 | `plain_image_confirmed` | `false` | `state: absent` after a live switch, with a pending halt or an operator stop: `.env` `IMAGES=` is the release the node must run |
 
 The webhook URL for alerts is never set in the repository. Fill
