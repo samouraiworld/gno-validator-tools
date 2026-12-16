@@ -101,13 +101,19 @@ gnosupervisor_gnoland_args:
 #   plain_image_confirmed  state absent only: true once .env IMAGES= runs the
 #                  release the supervisor switched to (needed after a live switch)
 #   version_check_user  uid:gid the supervisor runs the release check as
-#                  (--version-check-user). Never 0, never 65534 (nobody), and no
-#                  user or group of the host: another process of that uid could
-#                  signal the check or use up its process limit
-#   extra_args     more `gnosupervisor run` flags. Refused: the heal flags (set
-#                  through their keys), the flags the role sets (--role, --ledger,
-#                  --data-dir, --genesis, --cache-dir, --log-format, --node-name,
-#                  --metrics-addr, --version-check-*), "--" and any '$'
+#                  (--version-check-user). Empty: 61000+i:61000+i for the i-th
+#                  node of the host (0-based). One per node, never 0, never
+#                  65534 (nobody), below 61184 (systemd's dynamic users), and no
+#                  user, group or process of the host: another process of that
+#                  uid could signal the check or use up its process limit
+#   not_signing_confirmed  true lets a sentry or snapshotter whose container
+#                  does not run through the signing check: its voting power
+#                  cannot be read then (config.toml is still checked)
+#   extra_args     more `gnosupervisor run` flags, each written --name=value, and
+#                  only: --platform, --registry, --max-restarts, --poll-interval,
+#                  --halt-confirm-after, --restore-after, --max-restores-per-day,
+#                  --restore-confirm-after, --backups-keep (value: letters,
+#                  digits and . _ : / @ - only). The role sets the others.
 # Example:
 #   gnosupervisor_nodes:
 #     - { service: snapshotter, dir: /root/gnoland1-snapshotter, role: snapshotter }
@@ -131,5 +137,6 @@ gnosupervisor_node_defaults:
   max_restarts_per_hour: 3
   missed_blocks_alert: 20
   downtime_alert_after: "5m"
-  version_check_user: "61000:61000"
+  version_check_user: ""
+  not_signing_confirmed: false
   extra_args: []

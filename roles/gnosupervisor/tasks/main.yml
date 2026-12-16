@@ -4,6 +4,16 @@
 # No secret is rendered: the webhook URL goes in <dir>/gnosupervisor.env,
 # filled by hand on the host.
 
+- name: Work out each node's release check uid:gid
+  ansible.builtin.set_fact:
+    _gnosupervisor_check_users: >-
+      {%- set out = [] -%}
+      {%- for nd in gnosupervisor_nodes -%}
+      {%- set _ = out.append(nd.version_check_user | default('', true)
+                             or ((61000 + loop.index0) ~ ':' ~ (61000 + loop.index0))) -%}
+      {%- endfor -%}
+      {{ out }}
+
 - name: Assert the role variables
   ansible.builtin.assert:
     that:
@@ -17,15 +27,21 @@
       # One override file per deploy dir: one supervised node per dir.
       - gnosupervisor_nodes | map(attribute='dir', default='')
           | map('regex_replace', '/+$', '') | unique | length == gnosupervisor_nodes | length
+      - gnosupervisor_cache_root is match('^(/[A-Za-z0-9_][A-Za-z0-9._-]*)+$')
+      - gnosupervisor_state_dir is match('^(/[A-Za-z0-9_][A-Za-z0-9._-]*)+$')
+      # One release check uid:gid per node (default 61000+i).
+      - _gnosupervisor_check_users | unique | length == gnosupervisor_nodes | length
       - >-
-        (gnosupervisor_image | length > 0 and gnosupervisor_image is search('@sha256:[0-9a-f]{64}$'))
+        (gnosupervisor_image | length > 0 and gnosupervisor_image is match('^[a-z0-9][a-z0-9./_:-]*@sha256:[0-9a-f]{64}$'))
         or (gnosupervisor_image | length == 0 and gnosupervisor_version is match('^[0-9a-f]{40}$'))
     fail_msg: >-
       Set gnosupervisor_nodes for this host (one node per dir), the ledger pin
       gnosupervisor_ledger_gno_commit (40 hex) and gnosupervisor_ledger_sha256
       (64 hex) for a ledger that records every halt the chain has crossed,
       gnosupervisor_ready_timeout as 30 seconds or more, no '$' in
-      gnosupervisor_gnoland_args, and
+      gnosupervisor_gnoland_args, absolute gnosupervisor_cache_root and
+      gnosupervisor_state_dir, one version_check_user per node
+      ({{ _gnosupervisor_check_users }}), and
       either gnosupervisor_image as name@sha256:<digest> or
       gnosupervisor_version as a full 40-character commit.
 
@@ -42,10 +58,13 @@
 
 # --- Host prerequisites of the release check sandbox -------------------------------
 # The supervisor runs each downloaded release once (its version) under
-# Landlock and its own seccomp filter. Without them it still starts the node
-# but refuses every release at the next halt; the readiness check below would
-# catch it after the recreate. Checked first, so that a host without them
-# fails before any change.
+# Landlock and its own seccomp filter. Without Landlock it still starts the
+# node but refuses every release at the next halt. Docker's seccomp profile
+# is defence in depth for the node itself (no user namespace, no unshare);
+# the supervisor's filter does not need it. These checks are not complete
+# (Docker's profile could block the Landlock calls): the readiness check
+# after the recreate is what proves the sandbox runs. Checked first, so that
+# a host without them fails before any change.
 - name: Check the host prerequisites of the release check sandbox
   when: _gnosupervisor_any_present | bool
   block:
@@ -179,4 +198,5 @@
   loop: "{{ gnosupervisor_nodes }}"
   loop_control:
     loop_var: gnosupervisor_node
+    index_var: _gnosupervisor_node_index
     label: "{{ gnosupervisor_node.dir | default('?') }} {{ gnosupervisor_node.service | default('?') }}"
