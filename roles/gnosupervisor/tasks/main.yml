@@ -12,6 +12,8 @@
       - gnosupervisor_ledger_gno_commit is match('^[0-9a-f]{40}$')
       - gnosupervisor_ready_timeout | string is match('^[1-9][0-9]*$')
       - gnosupervisor_ready_timeout | int >= 30
+      # Compose would interpolate '$'.
+      - gnosupervisor_gnoland_args | map('string') | select('search', '[$]') | list | length == 0
       # One override file per deploy dir: one supervised node per dir.
       - gnosupervisor_nodes | map(attribute='dir', default='')
           | map('regex_replace', '/+$', '') | unique | length == gnosupervisor_nodes | length
@@ -22,7 +24,8 @@
       Set gnosupervisor_nodes for this host (one node per dir), the ledger pin
       gnosupervisor_ledger_gno_commit (40 hex) and gnosupervisor_ledger_sha256
       (64 hex) for a ledger that records every halt the chain has crossed,
-      gnosupervisor_ready_timeout as 30 seconds or more, and
+      gnosupervisor_ready_timeout as 30 seconds or more, no '$' in
+      gnosupervisor_gnoland_args, and
       either gnosupervisor_image as name@sha256:<digest> or
       gnosupervisor_version as a full 40-character commit.
 
@@ -36,6 +39,46 @@
       {{ gnosupervisor_nodes | rejectattr('state', 'defined') | list | length > 0
          or gnosupervisor_nodes | selectattr('state', 'defined')
               | selectattr('state', 'equalto', 'present') | list | length > 0 }}
+
+# --- Host prerequisites of the release check sandbox -------------------------------
+# The supervisor runs each downloaded release once (its version) under
+# Landlock and its own seccomp filter. Without them it still starts the node
+# but refuses every release at the next halt; the readiness check below would
+# catch it after the recreate. Checked first, so that a host without them
+# fails before any change.
+- name: Check the host prerequisites of the release check sandbox
+  when: _gnosupervisor_any_present | bool
+  block:
+    - name: Read the kernel's active security modules
+      ansible.builtin.slurp:
+        src: /sys/kernel/security/lsm
+      register: _gnosupervisor_lsm
+      failed_when: false
+
+    - name: Read Docker's security options
+      ansible.builtin.command:
+        argv: [docker, info, --format, "{{ '{{' }}json .SecurityOptions{{ '}}' }}"]
+      register: _gnosupervisor_docker_sec
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Refuse a host without Landlock or Docker seccomp
+      vars:
+        _lsm: "{{ (_gnosupervisor_lsm.content | default('') | b64decode | trim).split(',') }}"
+        _sec: "{{ _gnosupervisor_docker_sec.stdout | default('[]', true) | from_json }}"
+      ansible.builtin.assert:
+        that:
+          - "'landlock' in _lsm"
+          - _gnosupervisor_docker_sec.rc == 0
+          - _sec | select('search', '^name=seccomp(,|$)') | list | length > 0
+          - _sec | select('search', '^name=seccomp,.*profile=unconfined') | list | length == 0
+        fail_msg: >-
+          The release check sandbox needs Landlock enabled in the kernel
+          (/sys/kernel/security/lsm: '{{ _lsm | join(',') }}'; Linux 5.13 or
+          later, add landlock to the lsm= boot parameter if missing) and
+          Docker running with its seccomp profile (docker info security
+          options: {{ _sec }}).
 
 - name: Create the role's state dir and the cache root
   ansible.builtin.file:

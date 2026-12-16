@@ -18,6 +18,10 @@ the same service in the same dir.
 
 Per host (`gnosupervisor_enabled: true` and `gnosupervisor_nodes`):
 
+0. Checks the host prerequisites of the release check (see "Release check
+   sandbox"): Landlock in `/sys/kernel/security/lsm`, and Docker running with
+   its seccomp profile (`docker info`). A host without them fails before any
+   change.
 1. Builds the supervisor image on the host from a pinned commit
    (`gnosupervisor_version`, `deploy/Dockerfile`), with the tag
    `gnosupervisor:<commit>`. If the tag already exists with the same
@@ -35,6 +39,15 @@ Per host (`gnosupervisor_enabled: true` and `gnosupervisor_nodes`):
    - checks the node is deployed and that its `gnoland-data/config/config.toml`
      is one the supervisor runs: pebbledb, `halt_height = 0`,
      `skip_upgrade_height = 0`, RPC on TCP port 26657;
+   - refuses a node declared `sentry` or `snapshotter` that signs, whatever
+     its labels say: its `config.toml` sets a remote signer
+     (`consensus.priv_validator.remote_signer.server_address`, or
+     `tmkms_listener.listen_addr` in the tmkms fork), or, when it runs, its
+     RPC `/status` reports a voting power above 0 (a validator with a local
+     key). A running node whose RPC does not answer is refused too. A stopped
+     node is checked on `config.toml` only;
+   - refuses a `version_check_user` uid or gid that a user or group of the
+     host has (`getent`);
    - downloads the upgrade ledger from a pinned gno commit and checks its sha256;
    - creates `gnosupervisor.env` (mode 0600, empty) if it is missing;
    - renders the override, checks it with `docker compose config`, then runs
@@ -50,11 +63,14 @@ Per host (`gnosupervisor_enabled: true` and `gnosupervisor_nodes`):
      during the recreate can leave no container: run
      `docker compose up -d --no-deps <service>` by hand.
    - after a recreate, waits until the supervisor runs and has started gnoland
-     (status `running`, no restart, `starting gnoland` logged since its start,
-     `--heal` as asked). If it does not within `gnosupervisor_ready_timeout`
-     (300 s), the run fails. A container the run did not recreate must run
-     the supervisor image with `--heal` as asked and have stayed up 30 s (a
-     crash loop fails; a Docker restart or a log rotation does not). The
+     (status `running`, no restart, `release check sandbox ready` and
+     `starting gnoland` logged since its start, `--heal` as asked). If it does
+     not within `gnosupervisor_ready_timeout` (300 s), the run fails; it fails
+     at once when the supervisor logs that the release check cannot run. A
+     container the run did not recreate (a rerun with heal on) must run the
+     supervisor image with `--heal` as asked, have logged `release check
+     sandbox ready` since its last start and have stayed up 30 s (a crash loop
+     fails; a Docker restart does not). The
      Ansible autoheal units are never left retired beside a node the
      supervisor does not heal, nor in place beside one it heals.
    - on any failure after a change, puts the previous override back, and the
@@ -70,11 +86,37 @@ Per host (`gnosupervisor_enabled: true` and `gnosupervisor_nodes`):
    during a switch or a restore, and, unless the node has
    `plain_image_confirmed: true`, when the supervisor's state file records a
    live switch, a pending halt or a stop the operator lifts (see "Rollback").
+   These checks run at the start and again just before the recreate.
 
 The container runs as root, like the plain gnoland containers, so the root-based
-snapshot, restore and autoheal scripts keep working. It has no capabilities, a
-read-only root filesystem and `no-new-privileges`. It restarts at most 5 times
-(`on-failure:5`) and gets 75 s to stop.
+snapshot, restore and autoheal scripts keep working. It drops every capability
+and adds back only `CAP_SETUID` and `CAP_SETGID`, for the release check (below).
+It has a read-only root filesystem, `no-new-privileges` and a limit of 512
+tasks. It restarts at most 5 times (`on-failure:5`) and gets 75 s to stop.
+
+## Release check sandbox
+
+Before it uses a release, the supervisor runs the downloaded `gnoland` once
+(`gnoland version`) to check the version compiled into it (gno-node-supervisor
+`README.md`, "Artifacts"). From `05ef534` that run is sandboxed: it runs as
+`version_check_user` (default `61000:61000`), with no capability,
+`no_new_privs`, Landlock, a seccomp filter and limits. The role:
+
+- passes `--version-check-user=<version_check_user>`. Never root, never
+  `65534` (nobody, shared by other processes), and no uid or gid a user or
+  group of the host has. Nodes on one host may share it.
+- gives the container `CAP_SETUID` and `CAP_SETGID` to switch to that user.
+  gnoland does not get them: the supervisor starts it through a relay that
+  drops every capability and sets `no_new_privs`. gnoland therefore runs as
+  root with no capability: `gnoland-data` must belong to root (as in the
+  plain setup), and it cannot bind a port below 1024.
+- refuses the flags that would weaken the sandbox
+  (`--version-check-same-user`, `--version-check-without-landlock`) in
+  `extra_args`.
+- checks Landlock and Docker seccomp on the host first, and requires the log
+  line `release check sandbox ready` after the start. Without that line the
+  node would run, but every release would be refused at the next halt
+  (`halt-not-ready`).
 
 The role refuses to replace a `docker-compose.override.yml` it did not write,
 or a `gnosupervisor-upgrades.json` that is not a regular file, and accepts one supervised node per deploy dir (one override file per dir).
@@ -141,7 +183,7 @@ The full list, with comments, is in `defaults/main.yml`. Set them per host
 | --- | --- | --- |
 | `gnosupervisor_enabled` | `false` | opt-in per host |
 | `gnosupervisor_nodes` | `[]` | one entry per gnoland instance (below) |
-| `gnosupervisor_version` | `611372b2…` | gno-node-supervisor commit the image is built from |
+| `gnosupervisor_version` | `05ef5342…` | gno-node-supervisor commit the image is built from (05ef534 or later: release check sandbox) |
 | `gnosupervisor_image` | `""` | published image `name@sha256:…` instead of a local build |
 | `gnosupervisor_ledger_gno_commit` / `gnosupervisor_ledger_sha256` | required | pinned upgrade ledger; set both together |
 | `gnosupervisor_recreate` | `true` | run `docker compose up -d` for each node |
@@ -168,7 +210,8 @@ Keys of a `gnosupervisor_nodes` entry:
 | `stuck_after`, `max_restarts_per_hour` | `10m`, `3` | heal settings (at least `1m` and `1`) |
 | `missed_blocks_alert`, `downtime_alert_after` | `20`, `5m` | validator alerts |
 | `allow_validator` | `false` | must be `true` for `role: validator` (not supported yet) |
-| `extra_args` | `[]` | more `gnosupervisor run` flags |
+| `version_check_user` | `61000:61000` | `uid:gid` of the release check; never 0 or 65534, no host user or group |
+| `extra_args` | `[]` | more `gnosupervisor run` flags; refused: heal flags, flags the role sets (`--role`, `--ledger`, `--data-dir`, `--genesis`, `--cache-dir`, `--log-format`, `--node-name`, `--metrics-addr`, `--version-check-*`), `--` and any `$` |
 | `plain_image_confirmed` | `false` | `state: absent` after a live switch, with a pending halt or an operator stop: `.env` `IMAGES=` is the release the node must run |
 
 The webhook URL for alerts is never set in the repository. Fill
@@ -286,9 +329,19 @@ switch or a restore.
   or a restore that starts in the seconds left is not caught. A restore resumes
   after a restart (gno-node-supervisor `docs/restore.md`); still, run the role
   outside a halt window.
-- The readiness check shows the supervisor started gnoland. It does not check
-  the RPC, the height or the signer: watch the node's metrics and alerts after
-  each step.
+- The readiness check shows the supervisor started gnoland and that its
+  release check can run. It does not check the RPC, the height or the signer:
+  watch the node's metrics and alerts after each step.
+- A rerun with heal on reads `release check sandbox ready` from the logs since
+  the container's last start. If a long-running container's first lines
+  rotated out, the run fails: recreate it
+  (`docker compose up -d --no-deps --force-recreate <service>`).
+- After a host reboot or a restart of dockerd, the supervised node stays
+  stopped: Docker stops the container with SIGTERM, the supervisor stops
+  gnoland and exits 0, and `on-failure` does not restart a container that
+  exited 0. The plain containers (`restart: on-failure`, gnoland also exits 0)
+  behave the same way. Start it by hand after a reboot
+  (`docker compose up -d --no-deps <service>`), or watch for it.
 
 - While the override is in place, the plain entrypoint does not run. Changes to
   `.env` (peers, moniker) do not reach `config.toml`. Edit

@@ -14,8 +14,11 @@ gnosupervisor_enabled: false
 # No image of the supervisor is published yet: by default the role builds one
 # on the host from this commit of gno-node-supervisor (deploy/Dockerfile, whose
 # base images are pinned by digest), tagged gnosupervisor:<commit>. Pin a full
-# 40-character commit, never a branch.
-gnosupervisor_version: "611372b21526dda453b0826670a590a770516731"
+# 40-character commit, never a branch. 05ef534 runs the release check (the
+# downloaded gnoland's `version`) in a sandbox as a dedicated user: the role
+# gives the container CAP_SETUID/CAP_SETGID for it and waits for the line
+# "release check sandbox ready". Keep both when you switch to a published image.
+gnosupervisor_version: "05ef5342e1cf39285c7cddc560b8fd81b0a625a4"
 gnosupervisor_repo_url: "https://github.com/samouraiworld/gno-node-supervisor.git"
 gnosupervisor_src_dir: "/opt/gno-node-supervisor"
 # A published image instead of a local build: name@sha256:<digest> (a digest
@@ -97,6 +100,14 @@ gnosupervisor_gnoland_args:
 #   allow_validator  must be true for role validator (validator last, see README)
 #   plain_image_confirmed  state absent only: true once .env IMAGES= runs the
 #                  release the supervisor switched to (needed after a live switch)
+#   version_check_user  uid:gid the supervisor runs the release check as
+#                  (--version-check-user). Never 0, never 65534 (nobody), and no
+#                  user or group of the host: another process of that uid could
+#                  signal the check or use up its process limit
+#   extra_args     more `gnosupervisor run` flags. Refused: the heal flags (set
+#                  through their keys), the flags the role sets (--role, --ledger,
+#                  --data-dir, --genesis, --cache-dir, --log-format, --node-name,
+#                  --metrics-addr, --version-check-*), "--" and any '$'
 # Example:
 #   gnosupervisor_nodes:
 #     - { service: snapshotter, dir: /root/gnoland1-snapshotter, role: snapshotter }
@@ -120,4 +131,5 @@ gnosupervisor_node_defaults:
   max_restarts_per_hour: 3
   missed_blocks_alert: 20
   downtime_alert_after: "5m"
+  version_check_user: "61000:61000"
   extra_args: []

@@ -18,7 +18,9 @@ services:
     pull_policy: never
 {% endif %}
     # Root, as the plain gnoland containers: the snapshot, restore and autoheal
-    # scripts write gnoland-data as root. No capability, read-only root fs.
+    # scripts write gnoland-data as root. Read-only root fs. gnoland itself
+    # runs as root with no capability: the supervisor starts it through a
+    # relay that drops them all and sets no_new_privs.
     user: "0:0"
     entrypoint: ["/usr/bin/gnosupervisor"]
     command:
@@ -30,6 +32,9 @@ services:
       - --log-format=json
       - {{ ('--role=' ~ n.role) | to_json }}
       - {{ ('--node-name=' ~ n.node_name) | to_json }}
+      # The release check runs a downloaded binary as this uid:gid, in a
+      # sandbox (no capability, Landlock, seccomp, limits).
+      - {{ ('--version-check-user=' ~ n.version_check_user) | to_json }}
 {% if n.prepare_only | bool %}
       - --prepare-only
 {% endif %}
@@ -72,6 +77,12 @@ services:
     # Above the supervisor's --stop-timeout (60 s): gnoland flushes its state.
     stop_grace_period: 75s
     cap_drop: [ALL]
+    # Only to switch to version_check_user for the release check; gnoland
+    # does not get them (see user above).
+    cap_add: [SETUID, SETGID]
+    # Tasks of the whole container: supervisor, gnoland and the release check,
+    # whose own limit (64 threads of its uid) stays far below.
+    pids_limit: 512
     security_opt: ["no-new-privileges:true"]
     read_only: true
     tmpfs: [/tmp]
