@@ -68,16 +68,21 @@ _gnosupervisor_unpark_cmd: |
   rm -f "$MARKER"
 
 # Reads a file of the node's data dir, which gnoland (root in its container)
-# can replace at any time: never through a link, never a FIFO or a device,
-# never more than 1 MiB, and the parent dir must exist. Prints
+# can change at any time: no link below the data dir (each component opened
+# with O_NOFOLLOW), never a FIFO or a device, never more than 1 MiB, and the
+# data dir and the file's parent must exist. Prints
 # {"exists": bool, "content": base64}; any other case exits non-zero.
-# argv: path.
+# argv: data dir, path relative to it.
 _gnosupervisor_read_py: |
   import base64, json, os, stat, sys
-  p = sys.argv[1]
-  d = os.open(os.path.dirname(p), os.O_RDONLY | os.O_DIRECTORY)
+  base, rel = sys.argv[1], sys.argv[2]
+  p = os.path.join(base, rel)
+  parts = rel.split("/")
+  d = os.open(base, os.O_RDONLY | os.O_DIRECTORY)
+  for c in parts[:-1]:
+      d = os.open(c, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=d)
   try:
-      fd = os.open(os.path.basename(p), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=d)
+      fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=d)
   except FileNotFoundError:
       print(json.dumps({"exists": False, "content": ""})); sys.exit(0)
   st = os.fstat(fd)
@@ -94,8 +99,9 @@ _gnosupervisor_read_py: |
 # (consensus.priv_validator.remote_signer.server_address) or the tmkms fork
 # (consensus.priv_validator.tmkms_listener.listen_addr). Parsed with tomllib
 # (Python 3.11+); older Pythons fall back to a line scan that accepts any
-# spelling of the table header and of the value. Prints "signer" or "none";
-# a file tomllib cannot parse exits non-zero.
+# spelling of the table header and of the value, and exits non-zero on an
+# inline table or a multi-line value it cannot read. Prints "signer" or
+# "none"; a file tomllib cannot parse exits non-zero.
 _gnosupervisor_signer_py: |
   import base64, re, sys
   t = base64.b64decode(sys.stdin.read()).decode("utf-8")
@@ -113,6 +119,8 @@ _gnosupervisor_signer_py: |
   sec = ""
   for line in t.splitlines():
       s = line.split("#", 1)[0].strip()
+      if re.search(r"remote_signer|tmkms_listener|priv_validator", s) and ("{" in s or s.endswith(("[", "=", '"""', "'''"))):
+          sys.exit("config.toml: a form the line scan cannot read; install Python 3.11+ (tomllib)")
       h = re.match(r"^\[\s*([^\]]*?)\s*\]$", s)
       if h:
           sec = re.sub(r'["\'\s]', "", h.group(1)); continue

@@ -82,7 +82,7 @@ services:
     cap_add: [SETUID, SETGID]
     # Tasks of the whole container: supervisor, gnoland and the release check,
     # whose own limit (64 threads of its uid) stays far below.
-    pids_limit: 512
+    pids_limit: {{ gnosupervisor_pids_limit | int }}
     security_opt: ["no-new-privileges:true"]
     read_only: true
     tmpfs: [/tmp]

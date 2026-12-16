@@ -20,8 +20,9 @@ Per host (`gnosupervisor_enabled: true` and `gnosupervisor_nodes`):
 
 0. Checks the host prerequisites of the release check (see "Release check
    sandbox"): Landlock in `/sys/kernel/security/lsm`, and Docker running with
-   its seccomp profile (`docker info`). A host without them fails before any
-   change.
+   its seccomp profile and without userns-remap (`docker info`). A host
+   without them fails before any change. Two nodes of a host need deploy dirs
+   with distinct last components (compose names its project after it).
 1. Builds the supervisor image on the host from a pinned commit
    (`gnosupervisor_version`, `deploy/Dockerfile`), with the tag
    `gnosupervisor:<commit>`. If the tag already exists with the same
@@ -47,13 +48,16 @@ Per host (`gnosupervisor_enabled: true` and `gnosupervisor_nodes`):
      key). The voting power counts only once the node has caught up: a node
      still catching up is refused (run again later), and so is a running node
      whose RPC does not answer. A node whose container does not run is
-     refused unless it has `not_signing_confirmed: true`;
+     refused unless it has `not_signing_confirmed: true`. A refusal stops the
+     run for the whole host: set `state: absent` or fix that node first;
    - refuses a `version_check_user` uid or gid that a user, a group or a
      process of the host has (`getent`, `ps`);
    - after rendering the override, refuses a `docker-compose.yml` that widens
      the merged container (privileged, other capabilities, a host namespace,
-     devices, `seccomp`/`apparmor` options, host system paths or the Docker
-     socket mounted, another `pids_limit`, `read_only` or user);
+     devices, `seccomp`/`apparmor` options, shared namespaces, `volumes_from`,
+     `sysctls` and the like, another `pids_limit`, `read_only` or user). gnoland
+     runs as root, so the only read-write mounts allowed are the data dir and
+     the release cache; read-only mounts must be files under the node's dir;
    - downloads the upgrade ledger from a pinned gno commit and checks its sha256;
    - creates `gnosupervisor.env` (mode 0600, empty) if it is missing;
    - renders the override, checks it with `docker compose config`, then runs
@@ -110,8 +114,9 @@ Before it uses a release, the supervisor runs the downloaded `gnoland` once
 `version_check_user` (default `61000:61000`), with no capability,
 `no_new_privs`, Landlock, a seccomp filter and limits. The role:
 
-- passes `--version-check-user=<version_check_user>`, by default
-  `61000+i:61000+i` for the i-th node of the host. One per node: the check's
+- passes `--version-check-user=<version_check_user>`, by default `n:n` with
+  `n` in 61000-61183 derived from the node's dir and service (two nodes may
+  collide: the play fails, set it on one). One per node: the check's
   thread limit counts every task of that uid on the host. Never root, never
   `65534` (nobody), never in systemd's dynamic user range (61184-65519), and
   no uid or gid a user, a group or a process of the host has.
@@ -199,6 +204,7 @@ The full list, with comments, is in `defaults/main.yml`. Set them per host
 | `gnosupervisor_ledger_gno_commit` / `gnosupervisor_ledger_sha256` | required | pinned upgrade ledger; set both together |
 | `gnosupervisor_recreate` | `true` | run `docker compose up -d` for each node |
 | `gnosupervisor_allow_unguarded` | `false` | lifts the refusal of a validator; tests only (see "Not supported yet") |
+| `gnosupervisor_pids_limit` | `512` | task limit of each supervised container (512 or more) |
 | `gnosupervisor_ready_timeout` | `300` | seconds to wait after a recreate for the supervisor to start gnoland |
 | `gnosupervisor_gnoland_args` | as the plain entrypoint | flags after `--` for `gnoland start` |
 
@@ -221,9 +227,9 @@ Keys of a `gnosupervisor_nodes` entry:
 | `stuck_after`, `max_restarts_per_hour` | `10m`, `3` | heal settings (at least `1m` and `1`) |
 | `missed_blocks_alert`, `downtime_alert_after` | `20`, `5m` | validator alerts |
 | `allow_validator` | `false` | must be `true` for `role: validator` (not supported yet) |
-| `version_check_user` | `61000+i:61000+i` | `uid:gid` of the release check, one per node; never 0, 65534 or 61184-65519, no host user, group or process |
+| `version_check_user` | `n:n`, n in 61000-61183 from dir and service | `uid:gid` of the release check, one per node; never 0, 65534 or 61184-65519, no host user, group or process |
 | `not_signing_confirmed` | `false` | a sentry or snapshotter whose container does not run: `true` once you know it holds no validator key |
-| `extra_args` | `[]` | more `gnosupervisor run` flags, each `--name=value`, only `--platform`, `--registry`, `--max-restarts`, `--poll-interval`, `--halt-confirm-after`, `--restore-after`, `--max-restores-per-day`, `--restore-confirm-after`, `--backups-keep` |
+| `extra_args` | `[]` | more `gnosupervisor run` flags, each `--name=value`, only `--platform`, `--registry`, `--max-restarts`, `--poll-interval`, `--halt-confirm-after`, `--restore-after`, `--max-restores-per-day`, `--restore-confirm-after`, `--backups-keep`, `--min-free-after-restore` |
 | `plain_image_confirmed` | `false` | `state: absent` after a live switch, with a pending halt or an operator stop: `.env` `IMAGES=` is the release the node must run |
 
 The webhook URL for alerts is never set in the repository. Fill
@@ -355,6 +361,9 @@ switch or a restore.
 - The supervisor keeps `CAP_SETUID` and `CAP_SETGID` for its whole life
   (gnoland does not); `docker compose exec` into the container gets them
   too.
+- An admin command that checks a release (`gnosupervisor init`, run with
+  `docker compose run`) defaults to `--version-check-user=61000:61000`: pass
+  the node's own `version_check_user`.
 - After a host reboot or a restart of dockerd, the supervised node stays
   stopped: Docker stops the container with SIGTERM, the supervisor stops
   gnoland and exits 0, and `on-failure` does not restart a container that

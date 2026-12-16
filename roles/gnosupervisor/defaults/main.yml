@@ -57,6 +57,12 @@ gnosupervisor_recreate: true
 # tests on a throwaway host.
 gnosupervisor_allow_unguarded: false
 
+# Task limit of each supervised container (supervisor, gnoland and the release
+# check, whose own limit is 64 threads of its uid). 512 or more: the
+# supervisor's README assumes 512. A test node peaked at 21 tasks; watch
+# pids.current on large hosts.
+gnosupervisor_pids_limit: 512
+
 # Seconds to wait, after a recreate, for the supervisor to run and start
 # gnoland. A first start may download and verify a release: allow for it.
 gnosupervisor_ready_timeout: 300
@@ -101,8 +107,10 @@ gnosupervisor_gnoland_args:
 #   plain_image_confirmed  state absent only: true once .env IMAGES= runs the
 #                  release the supervisor switched to (needed after a live switch)
 #   version_check_user  uid:gid the supervisor runs the release check as
-#                  (--version-check-user). Empty: 61000+i:61000+i for the i-th
-#                  node of the host (0-based). One per node, never 0, never
+#                  (--version-check-user). Empty: n:n with n in 61000-61183,
+#                  derived from dir and service (stable when nodes are added or
+#                  reordered; two nodes may collide: then set it on one). One
+#                  uid and one gid per node, never 0, never
 #                  65534 (nobody), below 61184 (systemd's dynamic users), and no
 #                  user, group or process of the host: another process of that
 #                  uid could signal the check or use up its process limit
@@ -112,7 +120,8 @@ gnosupervisor_gnoland_args:
 #   extra_args     more `gnosupervisor run` flags, each written --name=value, and
 #                  only: --platform, --registry, --max-restarts, --poll-interval,
 #                  --halt-confirm-after, --restore-after, --max-restores-per-day,
-#                  --restore-confirm-after, --backups-keep (value: letters,
+#                  --restore-confirm-after, --backups-keep,
+#                  --min-free-after-restore (value: letters,
 #                  digits and . _ : / @ - only). The role sets the others.
 # Example:
 #   gnosupervisor_nodes:

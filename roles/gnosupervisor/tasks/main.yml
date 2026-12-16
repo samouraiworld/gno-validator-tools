@@ -9,8 +9,9 @@
     _gnosupervisor_check_users: >-
       {%- set out = [] -%}
       {%- for nd in gnosupervisor_nodes -%}
-      {%- set _ = out.append(nd.version_check_user | default('', true)
-                             or ((61000 + loop.index0) ~ ':' ~ (61000 + loop.index0))) -%}
+      {%- set i = 61000 + ((((nd.dir | default('') | regex_replace('/+$', '')) ~ ' ' ~ nd.service | default(''))
+                            | hash('sha1'))[:8] | int(base=16)) % 184 -%}
+      {%- set _ = out.append(nd.version_check_user | default('', true) or (i ~ ':' ~ i)) -%}
       {%- endfor -%}
       {{ out }}
 
@@ -22,6 +23,8 @@
       - gnosupervisor_ledger_gno_commit is match('^[0-9a-f]{40}$')
       - gnosupervisor_ready_timeout | string is match('^[1-9][0-9]*$')
       - gnosupervisor_ready_timeout | int >= 30
+      - gnosupervisor_pids_limit | string is match('^[1-9][0-9]*$')
+      - gnosupervisor_pids_limit | int >= 512
       # Compose would interpolate '$'.
       - gnosupervisor_gnoland_args | map('string') | select('search', '[$]') | list | length == 0
       # One override file per deploy dir: one supervised node per dir.
@@ -29,8 +32,14 @@
           | map('regex_replace', '/+$', '') | unique | length == gnosupervisor_nodes | length
       - gnosupervisor_cache_root is match('^(/[A-Za-z0-9_][A-Za-z0-9._-]*)+$')
       - gnosupervisor_state_dir is match('^(/[A-Za-z0-9_][A-Za-z0-9._-]*)+$')
-      # One release check uid:gid per node (default 61000+i).
-      - _gnosupervisor_check_users | unique | length == gnosupervisor_nodes | length
+      # One release check uid and one gid per node (default from dir and
+      # service: two nodes may collide, then set version_check_user).
+      - _gnosupervisor_check_users | map('string') | map('regex_replace', ':.*', '') | unique | length == gnosupervisor_nodes | length
+      - _gnosupervisor_check_users | map('string') | map('regex_replace', '^[^:]*:', '') | unique | length == gnosupervisor_nodes | length
+      # One compose project per node: compose names it after the dir's last
+      # component.
+      - gnosupervisor_nodes | map(attribute='dir', default='') | map('regex_replace', '/+$', '')
+          | map('basename') | unique | length == gnosupervisor_nodes | length
       - >-
         (gnosupervisor_image | length > 0 and gnosupervisor_image is match('^[a-z0-9][a-z0-9./_:-]*@sha256:[0-9a-f]{64}$'))
         or (gnosupervisor_image | length == 0 and gnosupervisor_version is match('^[0-9a-f]{40}$'))
@@ -40,8 +49,9 @@
       (64 hex) for a ledger that records every halt the chain has crossed,
       gnosupervisor_ready_timeout as 30 seconds or more, no '$' in
       gnosupervisor_gnoland_args, absolute gnosupervisor_cache_root and
-      gnosupervisor_state_dir, one version_check_user per node
-      ({{ _gnosupervisor_check_users }}), and
+      gnosupervisor_state_dir, one version_check_user uid and gid per node
+      ({{ _gnosupervisor_check_users }}; set it on one of two colliding nodes),
+      dirs with distinct last components (compose project names), and
       either gnosupervisor_image as name@sha256:<digest> or
       gnosupervisor_version as a full 40-character commit.
 
@@ -92,12 +102,14 @@
           - _gnosupervisor_docker_sec.rc == 0
           - _sec | select('search', '^name=seccomp(,|$)') | list | length > 0
           - _sec | select('search', '^name=seccomp,.*profile=unconfined') | list | length == 0
+          # The uid checks read the host's ids: a remapped container's are others.
+          - _sec | select('search', '^name=userns') | list | length == 0
         fail_msg: >-
           The release check sandbox needs Landlock enabled in the kernel
           (/sys/kernel/security/lsm: '{{ _lsm | join(',') }}'; Linux 5.13 or
           later, add landlock to the lsm= boot parameter if missing) and
-          Docker running with its seccomp profile (docker info security
-          options: {{ _sec }}).
+          Docker running with its seccomp profile and without userns-remap
+          (docker info security options: {{ _sec }}).
 
 - name: Create the role's state dir and the cache root
   ansible.builtin.file:
