@@ -1697,7 +1697,10 @@
       failed_when: false
       check_mode: false
 
-    # Only a container this run may have touched. The main step never starts a
+    # Only a container this run brought in line (compose up ran): a container
+    # the run never recreated still runs the previous files, and a compose up
+    # here would apply what a check refused (a widened docker-compose.yml, for
+    # one). The main step never starts a
     # stopped one, so --no-start keeps it stopped here too.
     - name: Bring the container back to the previous files
       ansible.builtin.command:
@@ -1711,7 +1714,7 @@
       register: _gnosupervisor_rescue_up
       when:
         - _gnosupervisor_rendered | bool or _gnosupervisor_removed | bool or _gnosupervisor_ledger_touched | bool
-        - _gnosupervisor_up_tried | bool or _gnosupervisor_was_running | bool
+        - _gnosupervisor_up_tried | bool
         - gnosupervisor_recreate | bool
         - not ansible_check_mode
         - _gnosupervisor_rescue_busy.rc | default(1) == 0
@@ -1793,6 +1796,8 @@
           ({{ ansible_failed_result.msg | default('', true) | truncate(200) }})
           {{ ('(the previous files were put back'
               ~ (' and the container brought back to them)' if _gnosupervisor_rescue_up is not skipped
+                 else ('; the container was not recreated by this run and was left as it is)'
+                       if not _gnosupervisor_up_tried | bool
                  else ('; the container was left as it is: a switch or a restore runs; run again once it is over)'
                        if _gnosupervisor_rescue_busy.stdout | default('') | trim == 'busy'
                        else ('; the container was left as it is: the supervisor recorded a live switch, a pending'
@@ -1804,7 +1809,7 @@
                              if (_gnosupervisor_rescue_busy.stdout | default('') | trim not in ['free', 'switched']
                                  and (_gnosupervisor_up_tried | bool or _gnosupervisor_was_running | bool)
                                  and gnosupervisor_recreate | bool and not ansible_check_mode)
-                             else '; the container was not touched)')))))
+                             else '; the container was not touched)'))))))
              if (_gnosupervisor_rendered | bool or _gnosupervisor_removed | bool or _gnosupervisor_ledger_touched | bool)
              else '(no file was changed)' }}{{
              '' if ansible_check_mode or not _gnosupervisor_heals_this | bool

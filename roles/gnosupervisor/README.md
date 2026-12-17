@@ -104,9 +104,11 @@ Per host (`gnosupervisor_enabled: true` and `gnosupervisor_nodes`):
      supervisor does not heal, nor in place beside one it heals.
    - on any failure after a change, puts the previous override back, and the
      previous ledger if the previous override was made for it (a copy that
-     failed the pin stays replaced). It brings the container back to them if
-     it was running or the run had recreated it; a container that was not
-     running stays not running. If the run was putting the autoheal units
+     failed the pin stays replaced). It brings the container back to them
+     only if the run had brought it in line (`docker compose up`); a
+     container the run never recreated keeps running the previous files, so
+     a refused `docker-compose.yml` is never applied by the rescue. A
+     container that was not running stays not running. If the run was putting the autoheal units
      back, it retires them again once the container heals again, and says so
      when it cannot.
 4. For each node with `state: absent`: removes its block of the override (the
