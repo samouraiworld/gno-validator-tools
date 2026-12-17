@@ -52,9 +52,10 @@ gnosupervisor_state_dir: "/var/lib/gnosupervisor"
 # timer is left as it is, see README.md).
 gnosupervisor_recreate: true
 
-# Not yet for production. Lifts the refusal of a validator, which needs
-# safeguards outside this role (see README.md "Not supported yet"). Only for
-# tests on a throwaway host.
+# A validator runs only under conditions that keep anything else from acting
+# on it without a lock (heal: false, prepare_only: true, no snapshot or
+# autoheal script or unit, exactly one external signer: README.md "Not
+# supported yet"). true lifts them all. Only for tests on a throwaway host.
 gnosupervisor_allow_unguarded: false
 
 # Task limit of each supervised container (supervisor, gnoland and the release
@@ -81,8 +82,10 @@ gnosupervisor_gnoland_args:
 #   service        compose service name of the node (sentry, validator, snapshotter)
 #   dir            the node's deploy dir, where its docker-compose.yml lives,
 #                  written exactly as autoheal_deploy_dir (no trailing slash).
-#                  One supervised node per dir: in compose/validator-sentry-tmkms
-#                  (sentry + validator in one dir) only one of them.
+#                  Several services of one dir may be supervised (sentry and
+#                  validator in compose/validator-sentry-tmkms): one block each
+#                  in the dir's override, distinct data_dir (set it), shared
+#                  ledger copy and gnosupervisor.env.
 #   role           sentry | snapshotter | validator
 #   state          present | absent (absent: back to the plain setup)
 #   data_dir       host path of the node's gnoland-data (default <dir>/gnoland-data;
@@ -104,6 +107,11 @@ gnosupervisor_gnoland_args:
 #   metrics_bind   127.0.0.1:<port> to publish Prometheus metrics on the host
 #                  (empty: no metrics; never another address: docker ports bypass ufw)
 #   allow_validator  must be true for role validator (validator last, see README)
+#   signer_socket_dir  validator only: host dir under dir that docker-compose.yml
+#                  mounts read-write for the external signer's unix socket (the
+#                  tmkms listener's privval.sock), e.g. <dir>/tmkms/run. Allowed
+#                  read-write in the supervised container besides the data dir
+#                  and the cache. Neither the data dir nor inside or around it.
 #   plain_image_confirmed  state absent only: true once .env IMAGES= runs the
 #                  release the supervisor switched to (needed after a live switch)
 #   version_check_user  uid:gid the supervisor runs the release check as
@@ -129,6 +137,12 @@ gnosupervisor_gnoland_args:
 # Example:
 #   gnosupervisor_nodes:
 #     - { service: snapshotter, dir: /root/gnoland1-snapshotter, role: snapshotter }
+# Two nodes of one dir (compose/validator-sentry-tmkms):
+#   gnosupervisor_nodes:
+#     - { service: sentry, dir: /srv/gno, role: sentry,
+#         data_dir: /srv/gno/sentry/gnoland-data }
+#     - { service: validator, dir: /srv/gno, role: validator, allow_validator: true,
+#         data_dir: /srv/gno/validator/gnoland-data, signer_socket_dir: /srv/gno/tmkms/run }
 gnosupervisor_nodes: []
 
 gnosupervisor_node_defaults:
@@ -142,6 +156,7 @@ gnosupervisor_node_defaults:
   node_name: ""
   metrics_bind: ""
   allow_validator: false
+  signer_socket_dir: ""
   plain_image_confirmed: false
   # Alert settings (see gno-node-supervisor docs/heal.md). The webhook URL is
   # never set here: it goes in <dir>/gnosupervisor.env on the host (mode 0600).

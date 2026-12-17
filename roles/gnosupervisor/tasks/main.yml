@@ -4,7 +4,7 @@
 # No secret is rendered: the webhook URL goes in <dir>/gnosupervisor.env,
 # filled by hand on the host.
 
-- name: Work out each node's release check uid:gid
+- name: Work out each node's release check uid:gid, key and data dir
   ansible.builtin.set_fact:
     _gnosupervisor_check_users: >-
       {%- set out = [] -%}
@@ -14,6 +14,28 @@
       {%- set _ = out.append(nd.version_check_user | default('', true) or (i ~ ':' ~ i)) -%}
       {%- endfor -%}
       {{ out }}
+    # Per node: "<dir> <service>", the effective data dir (the default of
+    # node.yml, <dir>/gnoland-data), and the metrics address if any. Trailing
+    # slashes removed: node.yml refuses them, the comparison must not miss one.
+    _gnosupervisor_node_keys: >-
+      {%- set out = [] -%}
+      {%- for nd in gnosupervisor_nodes -%}
+      {%- set _ = out.append((nd.dir | default('') | regex_replace('/+$', '')) ~ ' ' ~ nd.service | default('')) -%}
+      {%- endfor -%}
+      {{ out }}
+    _gnosupervisor_data_dirs: >-
+      {%- set out = [] -%}
+      {%- for nd in gnosupervisor_nodes -%}
+      {%- set _ = out.append((nd.data_dir | default('', true)
+                              or ((nd.dir | default('') | regex_replace('/+$', '')) ~ '/gnoland-data'))
+                             | regex_replace('/+$', '')) -%}
+      {%- endfor -%}
+      {{ out }}
+    _gnosupervisor_dirs: >-
+      {{ gnosupervisor_nodes | map(attribute='dir', default='') | map('regex_replace', '/+$', '') | unique | list }}
+    _gnosupervisor_metrics_binds: >-
+      {{ gnosupervisor_nodes | map(attribute='metrics_bind', default='') | map('default', '', true)
+         | map('string') | reject('equalto', '') | list }}
 
 - name: Assert the role variables
   ansible.builtin.assert:
@@ -27,31 +49,36 @@
       - gnosupervisor_pids_limit | int >= 512
       # Compose would interpolate '$'.
       - gnosupervisor_gnoland_args | map('string') | select('search', '[$]') | list | length == 0
-      # One override file per deploy dir: one supervised node per dir.
-      - gnosupervisor_nodes | map(attribute='dir', default='')
-          | map('regex_replace', '/+$', '') | unique | length == gnosupervisor_nodes | length
+      # Several supervised nodes may share a deploy dir (one service block
+      # each in its override file), never the same service of one dir...
+      - _gnosupervisor_node_keys | unique | length == gnosupervisor_nodes | length
+      # ...nor a data dir (two nodes of one dir need data_dir set) ...
+      - _gnosupervisor_data_dirs | unique | length == gnosupervisor_nodes | length
+      # ...nor a host port.
+      - _gnosupervisor_metrics_binds | unique | length == _gnosupervisor_metrics_binds | length
       - gnosupervisor_cache_root is match('^(/[A-Za-z0-9_][A-Za-z0-9._-]*)+$')
       - gnosupervisor_state_dir is match('^(/[A-Za-z0-9_][A-Za-z0-9._-]*)+$')
       # One release check uid and one gid per node (default from dir and
       # service: two nodes may collide, then set version_check_user).
       - _gnosupervisor_check_users | map('string') | map('regex_replace', ':.*', '') | unique | length == gnosupervisor_nodes | length
       - _gnosupervisor_check_users | map('string') | map('regex_replace', '^[^:]*:', '') | unique | length == gnosupervisor_nodes | length
-      # One compose project per node: compose names it after the dir's last
-      # component.
-      - gnosupervisor_nodes | map(attribute='dir', default='') | map('regex_replace', '/+$', '')
-          | map('basename') | unique | length == gnosupervisor_nodes | length
+      # One compose project per dir: compose names it after the dir's last
+      # component (the nodes of one dir share their project).
+      - _gnosupervisor_dirs | map('basename') | unique | length == _gnosupervisor_dirs | length
       - >-
         (gnosupervisor_image | length > 0 and gnosupervisor_image is match('^[a-z0-9][a-z0-9./_:-]*@sha256:[0-9a-f]{64}$'))
         or (gnosupervisor_image | length == 0 and gnosupervisor_version is match('^[0-9a-f]{40}$'))
     fail_msg: >-
-      Set gnosupervisor_nodes for this host (one node per dir), the ledger pin
+      Set gnosupervisor_nodes for this host (each dir and service once, each
+      effective data_dir once (two nodes of one dir need data_dir set:
+      {{ _gnosupervisor_data_dirs }}), each metrics_bind once), the ledger pin
       gnosupervisor_ledger_gno_commit (40 hex) and gnosupervisor_ledger_sha256
       (64 hex) for a ledger that records every halt the chain has crossed,
       gnosupervisor_ready_timeout as 30 seconds or more, no '$' in
       gnosupervisor_gnoland_args, absolute gnosupervisor_cache_root and
       gnosupervisor_state_dir, one version_check_user uid and gid per node
       ({{ _gnosupervisor_check_users }}; set it on one of two colliding nodes),
-      dirs with distinct last components (compose project names), and
+      distinct dirs with distinct last components (compose project names), and
       either gnosupervisor_image as name@sha256:<digest> or
       gnosupervisor_version as a full 40-character commit.
 

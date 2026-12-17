@@ -69,6 +69,16 @@
       - _gnosupervisor_n.missed_blocks_alert | string is match('^[1-9][0-9]*$')
       # Docker-published ports bypass ufw: localhost only.
       - _gnosupervisor_n.metrics_bind | length == 0 or _gnosupervisor_n.metrics_bind is match('^127\.0\.0\.1:[0-9]{1,5}$')
+      # The validator's external signer socket dir (mounted read-write by
+      # docker-compose.yml): a validator only, under its dir, apart from
+      # its data dir.
+      - _gnosupervisor_n.signer_socket_dir | string | length == 0
+        or (_gnosupervisor_n.role == 'validator'
+            and _gnosupervisor_n.signer_socket_dir is match('^(/[A-Za-z0-9_][A-Za-z0-9._-]*)+$')
+            and _gnosupervisor_n.signer_socket_dir.startswith(_gnosupervisor_n.dir ~ '/')
+            and _gnosupervisor_n.signer_socket_dir != _gnosupervisor_n.data_dir
+            and not _gnosupervisor_n.signer_socket_dir.startswith(_gnosupervisor_n.data_dir ~ '/')
+            and not _gnosupervisor_n.data_dir.startswith(_gnosupervisor_n.signer_socket_dir ~ '/'))
     fail_msg: >-
       gnosupervisor_nodes entry {{ gnosupervisor_node }}: needs service, an
       absolute dir without trailing slash, role sentry|snapshotter|validator
@@ -84,7 +94,9 @@
       --max-restore-regression, --snapshot-expand-ratio, as
       --name=value), version_check_user as <uid>:<gid> (not 0, not 65534, not
       61184-65519, at most 4294967294),
-      metrics_bind as 127.0.0.1:<port>, stuck_after of 1m or more,
+      metrics_bind as 127.0.0.1:<port>, signer_socket_dir on a validator only
+      (absolute, under dir, neither the data dir nor inside or around it),
+      stuck_after of 1m or more,
       counts of 1 or more, and well-formed node_name and trusted_peers.
 
 - name: Set the node's file paths
@@ -114,6 +126,40 @@
     fail_msg: >-
       {{ _gnosupervisor_override }} exists and was not written by roles/gnosupervisor.
       Move it aside by hand first.
+
+# --- Several supervised nodes in one dir -------------------------------------------
+# One override file per dir, one service block per supervised node of the dir.
+# A node's run changes only its own block and writes every other block exactly
+# as it finds it in the file: a node whose checks fail never puts another
+# node's new settings in place, and the rescue (the whole previous file back)
+# stays right. Read before any change.
+- name: Read the services of the existing compose override
+  ansible.builtin.set_fact:
+    _gnosupervisor_override_doc: >-
+      {{ (_gnosupervisor_override_old.content | b64decode | from_yaml)
+         if _gnosupervisor_override_stat.stat.exists else {'services': {}} }}
+
+- name: Refuse a compose override the role cannot merge
+  ansible.builtin.assert:
+    that:
+      - _gnosupervisor_override_doc is mapping
+      - _gnosupervisor_override_doc.keys() | list == ['services']
+      - _gnosupervisor_override_doc.services is mapping
+      - _gnosupervisor_override_doc.services.values() | reject('mapping') | list | length == 0
+    fail_msg: >-
+      {{ _gnosupervisor_override }} is not a compose file with one block per
+      service and nothing else, as roles/gnosupervisor writes it. Move it
+      aside by hand first.
+
+# _gnosupervisor_override_own: the file holds a block for this node (the
+# previous files run it under the supervisor). _gnosupervisor_override_others:
+# the blocks of the dir's other supervised nodes, kept as they are.
+- name: Split this node's block from the others
+  ansible.builtin.set_fact:
+    _gnosupervisor_override_own: "{{ _gnosupervisor_n.service in _gnosupervisor_override_doc.services }}"
+    _gnosupervisor_override_others: >-
+      {{ _gnosupervisor_override_doc.services | dict2items
+         | rejectattr('key', 'equalto', _gnosupervisor_n.service) | items2dict }}
 
 # Kept in memory so that a failed run puts the previous ledger back.
 - name: Look for a ledger copy
@@ -231,17 +277,91 @@
     _gnosupervisor_timer_off: "{{ _heals_this | bool and _supervisor_heals | bool }}"
     _gnosupervisor_timer_back: "{{ _heals_this | bool and _marker_is_ours | bool and not _supervisor_heals | bool }}"
 
-# A validator needs one lock shared with the snapshot, autoheal and restore
-# scripts first (README.md "Not supported yet").
-- name: Refuse a validator (not supported yet)
-  ansible.builtin.assert:
-    that:
-      - gnosupervisor_allow_unguarded | bool
-        or _gnosupervisor_n.state == 'absent'
-        or _gnosupervisor_n.role != 'validator'
-    fail_msg: >-
-      {{ _gnosupervisor_n.dir }} {{ _gnosupervisor_n.service }}: a validator is
-      not supported yet (see roles/gnosupervisor/README.md "Not supported yet").
+# --- A validator only where nothing else acts on it ----------------------------------
+# No lock is shared yet between the supervisor and the snapshot, autoheal and
+# restore scripts (README.md "Not supported yet"). A validator is accepted
+# only where nothing can act on it without that lock: the supervisor neither
+# heals nor restores it and never switches it on its own (prepare-only), no
+# snapshot, autoheal or restore script sits in its dir, and no snapshot or
+# autoheal unit exists on the host at all (installed, loaded, or parked by
+# this role: the role puts parked units back). Its config.toml must also
+# sign through exactly one external signer (checked below with the node's
+# files). gnosupervisor_allow_unguarded lifts all of it (tests only).
+- name: Check that nothing else acts on the validator
+  when:
+    - _gnosupervisor_n.state == 'present'
+    - _gnosupervisor_n.role == 'validator'
+    - not gnosupervisor_allow_unguarded | bool
+  block:
+    - name: Refuse heal, snapshot restore or the automatic switch on a validator
+      ansible.builtin.assert:
+        that:
+          - not _gnosupervisor_n.heal
+          - _gnosupervisor_n.prepare_only
+          - not _gnosupervisor_n.snapshot_restore
+        fail_msg: >-
+          {{ _gnosupervisor_n.dir }} {{ _gnosupervisor_n.service }}: a validator
+          needs heal: false, prepare_only: true and snapshot_restore: false (no
+          lock is shared yet with the supervisor's heal and switch; see
+          roles/gnosupervisor/README.md "Not supported yet").
+
+    # roles/snapshotter puts snapshot.sh and restore.sh in its dir,
+    # roles/autoheal check-stuck.sh, autoheal.sh and restore.sh in
+    # autoheal_deploy_dir: any of them in the validator's dir can stop, wipe
+    # or tar its data.
+    - name: Look for snapshot, autoheal or restore scripts and units
+      ansible.builtin.stat:
+        path: "{{ item }}"
+        follow: false
+        get_checksum: false
+      loop:
+        - "{{ _gnosupervisor_n.dir }}/snapshot.sh"
+        - "{{ _gnosupervisor_n.dir }}/autoheal.sh"
+        - "{{ _gnosupervisor_n.dir }}/restore.sh"
+        - "{{ _gnosupervisor_n.dir }}/check-stuck.sh"
+        - /etc/systemd/system/gno-snapshot.timer
+        - /etc/systemd/system/gno-snapshot.service
+        - /etc/systemd/system/gno-autoheal-check.timer
+        - /etc/systemd/system/gno-autoheal-check.service
+        - "{{ _gnosupervisor_park_dir }}/gno-autoheal-check.timer"
+        - "{{ _gnosupervisor_park_dir }}/gno-autoheal-check.service"
+      register: _gnosupervisor_val_files
+
+    # The same units the role pauses below, wherever systemd loads them from.
+    - name: Look for snapshot and autoheal units systemd knows
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - show
+          - --property=Id,LoadState
+          - gno-snapshot.timer
+          - gno-snapshot.service
+          - gno-autoheal-check.timer
+          - gno-autoheal-check.service
+      register: _gnosupervisor_val_units
+      changed_when: false
+      check_mode: false
+
+    - name: Refuse a validator something else can act on
+      vars:
+        _files: "{{ _gnosupervisor_val_files.results | selectattr('stat.exists') | map(attribute='item') | list }}"
+        _loaded: >-
+          {{ _gnosupervisor_val_units.stdout
+             | regex_findall('(?m)^Id=(\S+)\nLoadState=((?!not-found$)\S+)$')
+             | map('join', ' ') | list }}
+      ansible.builtin.assert:
+        that:
+          - _files | length == 0
+          - _loaded | length == 0
+          # Fail closed: one Id/LoadState pair per unit asked for.
+          - _gnosupervisor_val_units.stdout | regex_findall('(?m)^LoadState=') | length == 4
+        fail_msg: >-
+          {{ _gnosupervisor_n.dir }} {{ _gnosupervisor_n.service }}: a validator
+          is refused while a snapshot, autoheal or restore script or unit can
+          act on it without a lock (found: {{ (_files + _loaded) | join(', ') or 'none' }};
+          systemctl show read {{ _gnosupervisor_val_units.stdout | regex_findall('(?m)^LoadState=') | length }}
+          of 4 units). Remove them from this host (see
+          roles/gnosupervisor/README.md "Not supported yet").
 
 # Turning the timer back on needs a container recreated without --heal.
 - name: Refuse turning the autoheal timer back on without the recreate
@@ -278,10 +398,12 @@
       (the supervisor then heals it and the timer is turned off).
 
 # --- A rollback the plain image may not run --------------------------------------
+# Only a node the override runs under the supervisor (its own block): the
+# other blocks of the dir are other nodes.
 - name: Check the data dir of a node to roll back
   when:
     - _gnosupervisor_n.state == 'absent'
-    - _gnosupervisor_override_stat.stat.exists
+    - _gnosupervisor_override_own | bool
   block:
     - name: Look for the data dir and the supervisor's state file
       ansible.builtin.stat:
@@ -380,6 +502,24 @@
       loop_control:
         label: "{{ item.item }}"
 
+    # Resolved with the data dir before the widening check: it must exist.
+    - name: Look for the validator's signer socket dir
+      ansible.builtin.stat:
+        path: "{{ _gnosupervisor_n.signer_socket_dir }}"
+      register: _gnosupervisor_socket_stat
+      when: _gnosupervisor_n.signer_socket_dir | length > 0
+
+    - name: Fail if the signer socket dir is not a directory
+      ansible.builtin.assert:
+        that:
+          - _gnosupervisor_socket_stat.stat.isdir | default(false)
+        fail_msg: >-
+          {{ _gnosupervisor_n.dir }} {{ _gnosupervisor_n.service }}: signer_socket_dir
+          {{ _gnosupervisor_n.signer_socket_dir }} is not a directory. Set it to
+          the host dir docker-compose.yml mounts for the signer's socket
+          (e.g. <dir>/tmkms/run), or leave it empty.
+      when: _gnosupervisor_n.signer_socket_dir | length > 0
+
     - name: Read the node's config.toml
       ansible.builtin.command:
         argv: ["{{ _gnosupervisor_python }}", -I, -c, "{{ _gnosupervisor_read_py }}", "{{ _gnosupervisor_n.data_dir }}", config/config.toml]
@@ -428,6 +568,43 @@
           tmkms_listener.listen_addr): this node signs. Declare it as
           role: validator, service: validator.
       when: _gnosupervisor_n.role != 'validator'
+
+    # The other side: a supervised validator signs through exactly one
+    # external signer (gnokms or tmkms, which hold its key outside the
+    # container the role recreates). None: it
+    # would sign with the key file in its data dir; two: the role cannot
+    # tell which one signs. gnosupervisor_allow_unguarded lifts it (tests
+    # only).
+    - name: Read the validator's external signers in config.toml
+      ansible.builtin.command:
+        argv: ["{{ _gnosupervisor_python }}", -I, -c, "{{ _gnosupervisor_signer_py }}", count]
+        stdin: "{{ (_gnosupervisor_config.stdout | from_json).content }}"
+      register: _gnosupervisor_val_signer
+      changed_when: false
+      check_mode: false
+      when:
+        - _gnosupervisor_n.role == 'validator'
+        - not gnosupervisor_allow_unguarded | bool
+
+    - name: Refuse a validator without exactly one external signer
+      vars:
+        _signers: "{{ (_gnosupervisor_val_signer.stdout | from_json).signers }}"
+      ansible.builtin.assert:
+        that:
+          - _signers | length == 1
+        fail_msg: >-
+          {{ _gnosupervisor_n.dir }} {{ _gnosupervisor_n.service }}:
+          {{ _gnosupervisor_n.data_dir }}/config/config.toml sets
+          {{ ('no external signer (the node would sign with a local key)')
+             if _signers | length == 0
+             else ('two external signers (' ~ (_signers | join(' and ')) ~ ')') }}.
+          A validator needs exactly one of
+          consensus.priv_validator.remote_signer.server_address (gnokms) and
+          consensus.priv_validator.tmkms_listener.listen_addr (tmkms), set to
+          an address (not empty, not "none").
+      when:
+        - _gnosupervisor_n.role == 'validator'
+        - not gnosupervisor_allow_unguarded | bool
 
     # A validator with a local key shows only in its voting power, read from
     # the node's RPC once it has caught up (the voting power is the one at
@@ -727,6 +904,15 @@
         _gnosupervisor_ledger_touched: true
       when: _gnosupervisor_n.state == 'present'
 
+    # One ledger copy per dir, shared by the dir's supervised nodes: its pin
+    # is host-wide, so every node of the dir asks for the same content. A new
+    # ledger written during one node's run does not reach another node's
+    # running container: get_url (like copy, used by the rescue) writes a
+    # temporary file and renames it over the copy (atomic_move, os.rename),
+    # and a single-file bind mount keeps the inode it was given at container
+    # start. That container sees the new file only when it starts again (a
+    # Docker restart re-reads the path) or is recreated, which its own
+    # node's run does (its block's ledger-sha256 label changes).
     - name: Download the pinned upgrade ledger (sha256 checked)
       ansible.builtin.get_url:
         url: "{{ gnosupervisor_ledger_url }}"
@@ -766,6 +952,8 @@
         _gnosupervisor_rendered: true
       when: _gnosupervisor_n.state == 'present'
 
+    # The only supervised node of its dir (no other block in the file): the
+    # template as it is, comments included.
     - name: Render the compose override
       ansible.builtin.template:
         src: docker-compose.override.yml.j2
@@ -774,7 +962,32 @@
         group: root
         mode: "0640"
       register: _gnosupervisor_override_result
-      when: _gnosupervisor_n.state == 'present'
+      when:
+        - _gnosupervisor_n.state == 'present'
+        - _gnosupervisor_override_others | length == 0
+
+    # Other supervised nodes in the dir: their blocks as read from the file,
+    # this node's block as the template renders it, in one form that does not
+    # depend on which node writes it (a rerun of any node changes nothing).
+    # A block written by the single-node template keeps its settings here:
+    # compose does not recreate a container for a change of form.
+    - name: Render the compose override with the dir's other supervised nodes
+      vars:
+        _own: >-
+          {{ (lookup('ansible.builtin.template', 'docker-compose.override.yml.j2') | from_yaml)
+             .services[_gnosupervisor_n.service] }}
+      ansible.builtin.copy:
+        dest: "{{ _gnosupervisor_override }}"
+        content: "{{ _gnosupervisor_override_multi_header }}\n{{ {'services': _gnosupervisor_override_others
+                     | combine({_gnosupervisor_n.service: _own})}
+                     | to_nice_yaml(indent=2, width=1000000, sort_keys=true) }}"
+        owner: root
+        group: root
+        mode: "0640"
+      register: _gnosupervisor_override_merged
+      when:
+        - _gnosupervisor_n.state == 'present'
+        - _gnosupervisor_override_others | length > 0
 
     - name: Check that docker compose accepts the merged files
       ansible.builtin.command:
@@ -786,10 +999,14 @@
         - not ansible_check_mode
 
     # compose prints mount sources resolved: a dir reached through a link is
-    # compared by its real path too.
+    # compared by its real path too. Then a validator's signer socket dir, if
+    # set (4th line).
     - name: Resolve the node's dir, data dir and cache
       ansible.builtin.command:
-        argv: [realpath, --canonicalize-existing, --, "{{ _gnosupervisor_n.dir }}", "{{ _gnosupervisor_n.data_dir }}", "{{ _gnosupervisor_n.cache_dir }}"]
+        argv: >-
+          {{ ['realpath', '--canonicalize-existing', '--',
+              _gnosupervisor_n.dir, _gnosupervisor_n.data_dir, _gnosupervisor_n.cache_dir]
+             + ([_gnosupervisor_n.signer_socket_dir] if _gnosupervisor_n.signer_socket_dir | length > 0 else []) }}
       register: _gnosupervisor_real
       changed_when: false
       check_mode: false
@@ -820,12 +1037,15 @@
         _drop: "{{ _svc.cap_drop | default([]) | map('upper') | map('regex_replace', '^CAP_', '') | list }}"
         _sec: "{{ _svc.security_opt | default([]) | map('string') | list }}"
         # gnoland runs as root: it can write any root-owned file mounted
-        # read-write. Read-write: the data dir and the release cache only;
-        # read-only: files under the node's dir only.
+        # read-write. Read-write: the data dir and the release cache only,
+        # and a validator's signer socket dir when set; read-only: files
+        # under the node's dir only.
+        _sock: "{{ _gnosupervisor_n.signer_socket_dir | length > 0 }}"
         _bad_vols: >-
           {%- set bad = [] -%}
           {%- set real = _gnosupervisor_real.stdout_lines -%}
-          {%- set rw_ok = [_gnosupervisor_n.data_dir, _gnosupervisor_n.cache_dir, real[1], real[2]] -%}
+          {%- set rw_ok = [_gnosupervisor_n.data_dir, _gnosupervisor_n.cache_dir, real[1], real[2]]
+                          + ([_gnosupervisor_n.signer_socket_dir, real[3]] if _sock | bool else []) -%}
           {%- for v in _svc.volumes | default([]) -%}
           {%- set src = v.source | default('') | string -%}
           {%- set ro = v.read_only | default(false) | bool -%}
@@ -855,15 +1075,25 @@
           - _svc.pids_limit | default(0) | int == gnosupervisor_pids_limit | int
           - _svc.read_only | default(false) | bool
           - _svc.user | default('') == '0:0'
+          # The socket dir resolved (a link could point it anywhere): still
+          # under the node's dir, apart from the data dir.
+          - not _sock | bool
+            or (_gnosupervisor_real.stdout_lines | length == 4
+                and _gnosupervisor_real.stdout_lines[3].startswith(_gnosupervisor_real.stdout_lines[0] ~ '/')
+                and _gnosupervisor_real.stdout_lines[3] != _gnosupervisor_real.stdout_lines[1]
+                and not _gnosupervisor_real.stdout_lines[3].startswith(_gnosupervisor_real.stdout_lines[1] ~ '/')
+                and not _gnosupervisor_real.stdout_lines[1].startswith(_gnosupervisor_real.stdout_lines[3] ~ '/'))
         fail_msg: >-
           {{ _gnosupervisor_n.dir }}/docker-compose.yml widens the {{ _gnosupervisor_n.service }}
           container once merged with the override (privileged, capabilities
           {{ _caps }}, cap_drop {{ _drop }}, security_opt {{ _sec }}, shared
           namespaces {{ _shared }}, devices, volumes_from, group_add, sysctls,
           runtime, cgroup_parent, mounts {{ _bad_vols }} (read-write: the data
-          dir and the cache only; read-only: files under the node's dir), or a
-          different pids_limit, read_only or user). Remove that setting from
-          the service in docker-compose.yml.
+          dir and the cache only, and signer_socket_dir; read-only: files
+          under the node's dir), or a different pids_limit, read_only or
+          user), or signer_socket_dir resolves outside the node's dir or
+          into or around its data dir. Remove that setting from the service
+          in docker-compose.yml.
       when:
         - _gnosupervisor_n.state == 'present'
         - not ansible_check_mode
@@ -874,12 +1104,44 @@
         _gnosupervisor_removed: true
       when: _gnosupervisor_n.state == 'absent'
 
+    # The last supervised node of the dir (or none left in the file): the
+    # file goes.
     - name: Remove the compose override
       ansible.builtin.file:
         path: "{{ _gnosupervisor_override }}"
         state: absent
       register: _gnosupervisor_override_removed
-      when: _gnosupervisor_n.state == 'absent'
+      when:
+        - _gnosupervisor_n.state == 'absent'
+        - _gnosupervisor_override_others | length == 0
+
+    # Other supervised nodes stay: only this node's block goes, theirs are
+    # written as found (in the several-node form, even if one block is left:
+    # that node's next run writes it back in the single-node form, with the
+    # same settings, so compose does not recreate it). A file without this
+    # node's block is left as it is.
+    - name: Remove this node's block from the compose override (other nodes stay)
+      ansible.builtin.copy:
+        dest: "{{ _gnosupervisor_override }}"
+        content: "{{ _gnosupervisor_override_multi_header }}\n{{ {'services': _gnosupervisor_override_others}
+                     | to_nice_yaml(indent=2, width=1000000, sort_keys=true) }}"
+        owner: root
+        group: root
+        mode: "0640"
+      register: _gnosupervisor_override_pruned
+      when:
+        - _gnosupervisor_n.state == 'absent'
+        - _gnosupervisor_override_own | bool
+        - _gnosupervisor_override_others | length > 0
+
+    - name: Check that docker compose accepts the files left
+      ansible.builtin.command:
+        argv: [docker, compose, config, --no-env-resolution, --quiet]
+        chdir: "{{ _gnosupervisor_n.dir }}"
+      changed_when: false
+      when:
+        - _gnosupervisor_override_pruned is changed
+        - not ansible_check_mode
 
     # --- Both: bring the container in line with the files ----------------------------
     # compose recreates a container whose config, image or ledger label changed
@@ -893,7 +1155,9 @@
           {{ gnosupervisor_recreate | bool and not ansible_check_mode
              and (_gnosupervisor_was_running | bool
                   or _gnosupervisor_override_result is changed
+                  or _gnosupervisor_override_merged is changed
                   or _gnosupervisor_override_removed is changed
+                  or _gnosupervisor_override_pruned is changed
                   or _gnosupervisor_ledger_result is changed) }}
 
     # A recreate stops the supervisor: never in the middle of a switch or a
@@ -931,7 +1195,7 @@
         - _gnosupervisor_up_tried | bool
         - _gnosupervisor_live_state_stat.stat.exists
 
-    # A rollback (an override was there at the start) repeats here the checks
+    # A rollback (this node's block was there at the start) repeats here the checks
     # made at the start of the run: the supervisor may have recorded a switch,
     # a halt or a stop since. The plain node left after a rollback ignores the
     # state file: a rerun does not check it.
@@ -943,7 +1207,7 @@
           - _st is mapping
           - _st.restoring is not defined
           - _st.switching is not defined
-          - _gnosupervisor_n.state == 'present' or not _gnosupervisor_override_stat.stat.exists
+          - _gnosupervisor_n.state == 'present' or not _gnosupervisor_override_own | bool
             or _gnosupervisor_n.plain_image_confirmed | bool
             or (_st.switches | default([]) | length == 0 and _st.pending is not defined and _st.stopped is not defined)
         fail_msg: >-
@@ -1057,16 +1321,22 @@
         - _gnosupervisor_ready is not skipped
         - _gnosupervisor_ready.stdout_lines[2] | int == 0
 
+    # The ledger copy is shared by the dir's supervised nodes: it goes with
+    # the last block of the override.
     - name: Note that the ledger copy may be removed
       ansible.builtin.set_fact:
         _gnosupervisor_ledger_touched: true
-      when: _gnosupervisor_n.state == 'absent'
+      when:
+        - _gnosupervisor_n.state == 'absent'
+        - _gnosupervisor_override_others | length == 0
 
     - name: Remove the ledger copy
       ansible.builtin.file:
         path: "{{ _gnosupervisor_ledger }}"
         state: absent
-      when: _gnosupervisor_n.state == 'absent'
+      when:
+        - _gnosupervisor_n.state == 'absent'
+        - _gnosupervisor_override_others | length == 0
 
     # --- Back on, only if this role turned it off; inside the block: a failure
     # puts the supervisor's heal back, so the node always keeps one healer.
@@ -1107,8 +1377,10 @@
         - not _gnosupervisor_override_stat.stat.exists
 
     # The previous ledger goes back only if the previous override was made for
-    # it (its sha256 label). A copy that failed the pin (edited, corrupt) is
-    # not put back: the verified one stays.
+    # it: its sha256 in the ledger-sha256 label of any block (with several
+    # nodes in the dir, the copy is theirs too). A copy that failed the pin
+    # (edited, corrupt) is not put back: the verified one stays. Searched in
+    # the raw file: nothing to parse in the rescue.
     - name: Put the previous ledger copy back
       ansible.builtin.copy:
         dest: "{{ _gnosupervisor_ledger }}"
@@ -1191,7 +1463,7 @@
         - _gnosupervisor_rescue_busy.rc | default(1) == 0
         - _gnosupervisor_rescue_busy.stdout | default('') | trim == 'free'
           or (_gnosupervisor_rescue_busy.stdout | default('') | trim == 'switched'
-              and (_gnosupervisor_override_stat.stat.exists or _gnosupervisor_n.plain_image_confirmed | bool))
+              and (_gnosupervisor_override_own | bool or _gnosupervisor_n.plain_image_confirmed | bool))
 
     # What the container really runs now decides, not the override file: if it
     # runs the supervisor with --heal and the timer heals this node, the units
