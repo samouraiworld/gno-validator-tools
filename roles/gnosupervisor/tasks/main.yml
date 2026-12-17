@@ -151,12 +151,12 @@
 
 # The same, resolved on the host (a link makes two spellings one dir), also
 # in check mode. -m: a path may not exist yet. Data dirs, then release
-# caches, then the signer socket dirs that are set.
+# caches, then the signer socket dirs that are set, then the deploy dirs.
 - name: Resolve the host's data dirs, caches and signer socket dirs
   ansible.builtin.command:
     argv: >-
       {{ ['realpath', '-m', '--'] + _gnosupervisor_data_dirs + _gnosupervisor_cache_dirs
-         + (_gnosupervisor_socket_dirs | reject('equalto', '') | list) }}
+         + (_gnosupervisor_socket_dirs | reject('equalto', '') | list) + _gnosupervisor_dirs }}
   register: _gnosupervisor_real_paths
   changed_when: false
   check_mode: false
@@ -165,7 +165,9 @@
   vars:
     _n: "{{ gnosupervisor_nodes | length }}"
     _lines: "{{ _gnosupervisor_real_paths.stdout_lines }}"
-    _socks: "{{ _lines[(2 * (_n | int)) :] }}"
+    _m: "{{ _gnosupervisor_socket_dirs | reject('equalto', '') | list | length }}"
+    _socks: "{{ _lines[(2 * (_n | int)) : (2 * (_n | int) + (_m | int))] }}"
+    _real_dirs: "{{ _lines[(2 * (_n | int) + (_m | int)) :] }}"
   ansible.builtin.set_fact:
     _gnosupervisor_real_data: "{{ _lines[: (_n | int)] }}"
     _gnosupervisor_real_cache: "{{ _lines[(_n | int) : (2 * (_n | int))] }}"
@@ -182,6 +184,10 @@
       {%- endif -%}
       {%- endfor -%}
       {{ out }}
+    # The dir holding each signer socket dir (the signer's own dir, with its
+    # keys), unless it is a deploy dir: no read-only mount may reach it.
+    _gnosupervisor_real_socket_parents: >-
+      {{ _socks | map('dirname') | reject('in', _real_dirs) | unique | list }}
 
 - name: Refuse data dirs that are, hold or sit in one another once resolved
   vars:
@@ -200,6 +206,7 @@
     that:
       - _gnosupervisor_real_paths.stdout_lines | length
         == 2 * (gnosupervisor_nodes | length) + (_gnosupervisor_socket_dirs | reject('equalto', '') | list | length)
+           + (_gnosupervisor_dirs | length)
       - _overlaps | length == 0
     fail_msg: >-
       Two nodes' data dirs are the same dir, or one holds the other, once

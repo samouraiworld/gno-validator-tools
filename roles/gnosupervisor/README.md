@@ -68,7 +68,9 @@ Per host (`gnosupervisor_enabled: true` and `gnosupervisor_nodes`):
      runs as root, so the only read-write mounts allowed are the data dir and
      the release cache (and a validator's `signer_socket_dir`, the signer's
      socket dir, when set); read-only mounts must be files under the node's
-     dir;
+     dir, neither in nor around another node's data dir, a signer socket dir
+     or the dir that holds it (the signer's own dir, unless it is a deploy
+     dir);
    - downloads the upgrade ledger from a pinned gno commit and checks its sha256;
    - creates `gnosupervisor.env` (mode 0600, empty) if it is missing;
    - renders its block of the override (the file holds one block per

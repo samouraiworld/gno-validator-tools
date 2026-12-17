@@ -12,7 +12,8 @@
            'version_check_user': _gnosupervisor_check_users[_gnosupervisor_node_index],
            'cache_dir': gnosupervisor_cache_root ~ '/'
                         ~ (gnosupervisor_node.dir | default('') | hash('sha1'))[:12] ~ '-'
-                        ~ gnosupervisor_node.service | default('')
+                        ~ gnosupervisor_node.service | default(''),
+           'signer_socket_dir': gnosupervisor_node.signer_socket_dir | default('', true)
          }) }}
 
 - name: Assert the node's settings
@@ -174,8 +175,9 @@
       {%- set out = [] -%}
       {%- for nd in gnosupervisor_nodes -%}
       {%- if (nd.dir | default('') | regex_replace('/+$', '')) == _gnosupervisor_n.dir
+            and nd.service | default('') | length > 0
             and nd.service | default('') != _gnosupervisor_n.service -%}
-      {%- set _ = out.append((nd.service ~ ': 0') | from_yaml | list | first) -%}
+      {%- set _ = out.append((nd.service | default('') ~ ': 0') | from_yaml | list | first) -%}
       {%- endif -%}
       {%- endfor -%}
       {{ out }}
@@ -564,7 +566,19 @@
             argv: [realpath, --canonicalize-existing, --, "{{ _gnosupervisor_n.signer_socket_dir }}", "{{ _gnosupervisor_n.dir }}"]
           register: _gnosupervisor_socket_paths
           changed_when: false
+          failed_when: false
           check_mode: false
+
+        - name: Fail if the signer socket dir does not exist
+          ansible.builtin.assert:
+            that:
+              - _gnosupervisor_socket_paths.rc == 0
+              - _gnosupervisor_socket_paths.stdout_lines | length == 2
+            fail_msg: >-
+              {{ _gnosupervisor_n.dir }} {{ _gnosupervisor_n.service }}: signer_socket_dir
+              {{ _gnosupervisor_n.signer_socket_dir }} does not exist (or a link on its
+              way leads nowhere). Create it, or deploy the signer first, then run
+              again. ({{ _gnosupervisor_socket_paths.stderr | default('') | truncate(150) }})
 
         - name: Look at the resolved signer socket dir
           ansible.builtin.stat:
@@ -1168,7 +1182,8 @@
         # read-write. Read-write: the data dir and the release cache only,
         # and a validator's signer socket dir (its real path, checked before
         # any change) when set; read-only: files under the node's dir only,
-        # never in another node's data dir or in a signer socket dir.
+        # never in, nor around, another node's data dir, a signer socket dir
+        # or the dir that holds it (the signer's own, unless a deploy dir).
         _off_limits: >-
           {%- set out = [] -%}
           {%- for p in _gnosupervisor_real_data -%}
@@ -1176,7 +1191,7 @@
           {%- set _ = out.append(p) -%}
           {%- endif -%}
           {%- endfor -%}
-          {{ out + (_gnosupervisor_real_sockets | reject('equalto', '') | list) }}
+          {{ out + (_gnosupervisor_real_sockets | reject('equalto', '') | list) + _gnosupervisor_real_socket_parents }}
         _bad_vols: >-
           {%- set bad = [] -%}
           {%- set real = _gnosupervisor_real.stdout_lines -%}
@@ -1192,7 +1207,7 @@
           {%- set r.src = ro_real[k.i] | default('') -%}
           {%- set k.i = k.i + 1 -%}
           {%- for p in _off_limits -%}
-          {%- if r.src == p or r.src.startswith(p ~ '/') -%}
+          {%- if r.src == p or r.src.startswith(p ~ '/') or p.startswith(r.src ~ '/') -%}
           {%- set r.hit = true -%}
           {%- endif -%}
           {%- endfor -%}
@@ -1231,8 +1246,8 @@
           namespaces {{ _shared }}, devices, volumes_from, group_add, sysctls,
           runtime, cgroup_parent, mounts {{ _bad_vols }} (read-write: the data
           dir and the cache only, and signer_socket_dir; read-only: files
-          under the node's dir, outside other nodes' data dirs and signer
-          socket dirs), or a different pids_limit, read_only or user). Remove
+          under the node's dir, neither in nor around another node's data dir,
+          a signer socket dir or the signer's own dir), or a different pids_limit, read_only or user). Remove
           that setting from the service in docker-compose.yml.
       when:
         - _gnosupervisor_n.state == 'present'
@@ -1428,6 +1443,11 @@
         _gnosupervisor_ready.rc == 0
         and _gnosupervisor_ready.stdout_lines | length == 6
         and (_gnosupervisor_ready.stdout_lines[3] | int > 0
+             or ((_gnosupervisor_ready.stdout_lines[0].split(' ') | length) >= 2
+                 and (_gnosupervisor_ready.stdout_lines[0].split(' ')[0] in ['exited', 'dead']
+                      or (_gnosupervisor_up is changed
+                          and (_gnosupervisor_ready.stdout_lines[0].split(' ')[0] == 'restarting'
+                               or _gnosupervisor_ready.stdout_lines[0].split(' ')[1] | int > 0))))
              or ((_gnosupervisor_ready.stdout_lines[0].split(' ') | length) >= 4
                  and _gnosupervisor_ready.stdout_lines[0].split(' ')[0] == 'running'
                  and _gnosupervisor_ready.stdout_lines[0].split(' ')[2] == _gnosupervisor_image_ref
@@ -1444,6 +1464,22 @@
         - not ansible_check_mode
         - _gnosupervisor_was_running | bool
         - gnosupervisor_recreate | bool
+
+    # A container that stopped, or restarted since the recreate, ends the wait
+    # above at once (a crash loop): fail now, the rescue brings the previous
+    # files back without waiting out gnosupervisor_ready_timeout.
+    - name: Refuse a container that stopped or restarted after the recreate
+      vars:
+        _st: "{{ _gnosupervisor_ready.stdout_lines[0].split(' ') }}"
+      ansible.builtin.assert:
+        that:
+          - _st[0] not in ['exited', 'dead']
+          - _gnosupervisor_up is not changed or (_st[0] != 'restarting' and _st[1] | int == 0)
+        fail_msg: >-
+          {{ _gnosupervisor_n.dir }} {{ _gnosupervisor_n.service }}: the container is
+          {{ _st[0] }} ({{ _st[1] | default('?') }} restarts){{ ' since the recreate' if _gnosupervisor_up is changed else '' }}.
+          Check docker compose logs {{ _gnosupervisor_n.service }}.
+      when: _gnosupervisor_ready is not skipped
 
     - name: Refuse a supervisor whose release check cannot run
       ansible.builtin.assert:
