@@ -5,7 +5,8 @@ gnosupervisor_override_marker: "Rendered by roles/gnosupervisor (gno-validator-t
 
 # Head of an override that holds several supervised services of one dir.
 # The same for every node, so that each node's run writes the same bytes:
-# below it, {'services': ...} through to_nice_yaml (sorted keys).
+# below it, {'services': ...} as JSON with sorted keys (JSON is YAML, and
+# its strings stay strings).
 _gnosupervisor_override_multi_header: |
   # {{ gnosupervisor_override_marker }}
   # Docker compose merges this file into docker-compose.yml. One block per
@@ -108,65 +109,70 @@ _gnosupervisor_read_py: |
 # Says whether a config.toml (read with _gnosupervisor_read_py, content on
 # stdin as base64) sets a remote signer: gnokms
 # (consensus.priv_validator.remote_signer.server_address) or the tmkms fork
-# (consensus.priv_validator.tmkms_listener.listen_addr). Parsed with tomllib
-# (Python 3.11+); older Pythons fall back to a line scan that accepts any
-# spelling of the table header and of the value, and exits non-zero on an
-# inline table or a multi-line value it cannot read. Prints "signer" or
-# "none"; a file tomllib cannot parse exits non-zero.
+# (consensus.priv_validator.tmkms_listener.listen_addr). Table and key names
+# are matched in any case, as gnoland's TOML reader does. Parsed with
+# tomllib (Python 3.11+); older Pythons fall back to a line scan that
+# accepts any spelling of the table header and of the value, and exits
+# non-zero on an inline table or a multi-line value it cannot read. Prints
+# "signer" or "none"; a file tomllib cannot parse exits non-zero.
 # With the argument "count" (the validator gate), prints instead
 # {"signers": [...]}: the ones of remote_signer and tmkms_listener whose
-# address is set to anything but empty or "none" (any case).
+# address is set to anything but empty or "none" (any case). That mode
+# needs tomllib and exits non-zero without it (the line scan can miscount).
 _gnosupervisor_signer_py: |
   import base64, json, re, sys
   count = sys.argv[1:] == ["count"]
-  found = set()
-  def note(name, v):
-      v = str(v).strip()
-      if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
-          v = v[1:-1].strip()
-      if v and v.lower() != "none":
-          found.add(name)
   t = base64.b64decode(sys.stdin.read()).decode("utf-8")
   try:
       import tomllib
   except ImportError:
       tomllib = None
+  def ci(d, name):
+      if not isinstance(d, dict):
+          sys.exit("config.toml: a value where a table is expected, before " + name)
+      return [v for k, v in d.items() if isinstance(k, str) and k.lower() == name]
+  def values(c, table, key):
+      return [v for cs in ci(c, "consensus") for pv in ci(cs, "priv_validator")
+              for tb in ci(pv, table) for v in ci(tb, key)]
   if tomllib is not None:
       c = tomllib.loads(t)
-      pv = (c.get("consensus") or {}).get("priv_validator") or {}
-      rs = (pv.get("remote_signer") or {}).get("server_address") or ""
-      tl = (pv.get("tmkms_listener") or {}).get("listen_addr") or ""
+      rs = values(c, "remote_signer", "server_address")
+      tl = values(c, "tmkms_listener", "listen_addr")
       if count:
-          note("remote_signer", rs)
-          note("tmkms_listener", tl)
+          found = set()
+          for name, vs in (("remote_signer", rs), ("tmkms_listener", tl)):
+              for v in vs:
+                  v = str(v or "").strip()
+                  if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+                      v = v[1:-1].strip()
+                  if v and v.lower() != "none":
+                      found.add(name)
           print(json.dumps({"signers": sorted(found)}))
           sys.exit(0)
-      print("signer" if str(rs).strip() or str(tl).strip() else "none")
+      print("signer" if any(str(v or "").strip() for v in rs + tl) else "none")
       sys.exit(0)
+  if count:
+      sys.exit("counting the signers of config.toml needs Python 3.11+ (tomllib)")
   sec = ""
   for line in t.splitlines():
       s = line.split("#", 1)[0].strip()
-      if re.search(r"remote_signer|tmkms_listener|priv_validator", s) and ("{" in s or s.endswith(("[", "=", '"""', "'''"))):
+      if re.search(r"remote_signer|tmkms_listener|priv_validator", s, re.I) and ("{" in s or s.endswith(("[", "=", '"""', "'''"))):
           sys.exit("config.toml: a form the line scan cannot read; install Python 3.11+ (tomllib)")
       h = re.match(r"^\[\s*([^\]]*?)\s*\]$", s)
       if h:
-          sec = re.sub(r'["\'\s]', "", h.group(1)); continue
+          sec = re.sub(r'["\'\s]', "", h.group(1)).lower(); continue
       m = re.match(r'^([A-Za-z0-9_."\'-]+)\s*=\s*(.*)$', s)
       if not m:
           continue
-      key = sec + "." + re.sub(r'["\'\s]', "", m.group(1))
+      key = sec + "." + re.sub(r'["\'\s]', "", m.group(1)).lower()
       val = m.group(2).strip()
-      if key.endswith(("priv_validator.remote_signer.server_address", "priv_validator.tmkms_listener.listen_addr")):
-          if count:
-              note(key.split(".")[-2], val); continue
-          if val not in ('""', "''"):
-              print("signer"); sys.exit(0)
-      if key.endswith(("priv_validator.remote_signer", "priv_validator.tmkms_listener")) \
-         and re.search(r"(server_address|listen_addr)\s*=\s*(\"[^\"]|'[^'])", val):
-          if count:
-              sys.exit("config.toml: an inline signer table the line scan cannot read; install Python 3.11+ (tomllib)")
+      if key.endswith(("priv_validator.remote_signer.server_address", "priv_validator.tmkms_listener.listen_addr")) \
+         and val not in ('""', "''"):
           print("signer"); sys.exit(0)
-  print(json.dumps({"signers": sorted(found)}) if count else "none")
+      if key.endswith(("priv_validator.remote_signer", "priv_validator.tmkms_listener")) \
+         and re.search(r"(server_address|listen_addr)\s*=\s*(\"[^\"]|'[^'])", val, re.I):
+          print("signer"); sys.exit(0)
+  print("none")
 
 # The host's Python, for the readers above.
 _gnosupervisor_python: >-

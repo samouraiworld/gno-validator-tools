@@ -111,7 +111,9 @@ gnosupervisor_gnoland_args:
 #                  mounts read-write for the external signer's unix socket (the
 #                  tmkms listener's privval.sock), e.g. <dir>/tmkms/run. Allowed
 #                  read-write in the supervised container besides the data dir
-#                  and the cache. Neither the data dir nor inside or around it.
+#                  and the cache. It must hold sockets only (never the signer's
+#                  own dir, which holds its keys), and neither be, hold nor sit
+#                  in any data dir or release cache of the host.
 #   plain_image_confirmed  state absent only: true once .env IMAGES= runs the
 #                  release the supervisor switched to (needed after a live switch)
 #   version_check_user  uid:gid the supervisor runs the release check as

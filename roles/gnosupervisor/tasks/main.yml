@@ -36,6 +36,64 @@
     _gnosupervisor_metrics_binds: >-
       {{ gnosupervisor_nodes | map(attribute='metrics_bind', default='') | map('default', '', true)
          | map('string') | reject('equalto', '') | list }}
+    # Per node, as node.yml derives them: the release cache, and the signer
+    # socket dir ('' when not set).
+    _gnosupervisor_cache_dirs: >-
+      {%- set out = [] -%}
+      {%- for nd in gnosupervisor_nodes -%}
+      {%- set _ = out.append(gnosupervisor_cache_root ~ '/'
+                             ~ (nd.dir | default('') | hash('sha1'))[:12] ~ '-'
+                             ~ nd.service | default('')) -%}
+      {%- endfor -%}
+      {{ out }}
+    _gnosupervisor_socket_dirs: >-
+      {%- set out = [] -%}
+      {%- for nd in gnosupervisor_nodes -%}
+      {%- set _ = out.append(nd.signer_socket_dir | default('', true) | string | regex_replace('/+$', '')) -%}
+      {%- endfor -%}
+      {{ out }}
+    _gnosupervisor_validator_present: >-
+      {{ gnosupervisor_nodes | selectattr('role', 'defined') | selectattr('role', 'equalto', 'validator')
+         | map(attribute='state', default=gnosupervisor_node_defaults.state | default('present'))
+         | select('equalto', 'present') | list | length > 0 }}
+
+# No path of a node may be, hold or sit in another: every data dir, release
+# cache and signer socket dir of the host, compared as written (the real
+# paths are compared below). A socket dir around a data dir would give the
+# container that mounts it read-write the other node's data.
+- name: Find the host's paths that hold one another
+  vars:
+    _paths: >-
+      {{ _gnosupervisor_data_dirs + _gnosupervisor_cache_dirs + (_gnosupervisor_socket_dirs | reject('equalto', '') | list) }}
+  ansible.builtin.set_fact:
+    _gnosupervisor_path_overlaps: >-
+      {%- set out = [] -%}
+      {%- for a in _paths -%}
+      {%- set i = loop.index -%}
+      {%- for b in _paths[i:] -%}
+      {%- if a == b or a.startswith(b ~ '/') or b.startswith(a ~ '/') -%}
+      {%- set _ = out.append(a ~ ' / ' ~ b) -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {%- endfor -%}
+      {{ out }}
+    # Service names YAML 1.1 reads as something else than a string (yes, on,
+    # null, 123, 1e3, 0o17...), in a dir with more than one node: the
+    # several-node override parses its service names back.
+    _gnosupervisor_bad_shared_names: >-
+      {%- set out = [] -%}
+      {%- set dirs = gnosupervisor_nodes | map(attribute='dir', default='') | map('regex_replace', '/+$', '') | list -%}
+      {%- for nd in gnosupervisor_nodes -%}
+      {%- set svc = nd.service | default('') | string -%}
+      {%- if dirs | select('equalto', dirs[loop.index0]) | list | length > 1
+            and svc is match('^[a-z0-9][a-z0-9_-]*$')
+            and (svc is match('^(y|n|yes|no|on|off|true|false|null)$', ignorecase=true)
+                 or svc is match('^([0-9][0-9_]*([.][0-9_]*)?(e[-+]?[0-9]+)?|0o[0-7_]+|0x[0-9a-f_]+|0b[01_]+)$', ignorecase=true)
+                 or not ((svc ~ ': 0') | from_yaml | list | first) is string) -%}
+      {%- set _ = out.append(dirs[loop.index0] ~ ' ' ~ svc) -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {{ out }}
 
 - name: Assert the role variables
   ansible.builtin.assert:
@@ -54,8 +112,13 @@
       - _gnosupervisor_node_keys | unique | length == gnosupervisor_nodes | length
       # ...nor a data dir (two nodes of one dir need data_dir set) ...
       - _gnosupervisor_data_dirs | unique | length == gnosupervisor_nodes | length
-      # ...nor a host port.
+      # ...nor a host port, nor a path inside another node's ...
       - _gnosupervisor_metrics_binds | unique | length == _gnosupervisor_metrics_binds | length
+      - _gnosupervisor_path_overlaps | length == 0
+      # ...and the nodes of a shared dir need plain service names.
+      - _gnosupervisor_bad_shared_names | length == 0
+      # Values read from the host are data, never templated on the controller.
+      - ansible_version.full is version('2.19', '>=')
       - gnosupervisor_cache_root is match('^(/[A-Za-z0-9_][A-Za-z0-9._-]*)+$')
       - gnosupervisor_state_dir is match('^(/[A-Za-z0-9_][A-Za-z0-9._-]*)+$')
       # One release check uid and one gid per node (default from dir and
@@ -78,9 +141,69 @@
       gnosupervisor_gnoland_args, absolute gnosupervisor_cache_root and
       gnosupervisor_state_dir, one version_check_user uid and gid per node
       ({{ _gnosupervisor_check_users }}; set it on one of two colliding nodes),
-      distinct dirs with distinct last components (compose project names), and
+      distinct dirs with distinct last components (compose project names),
+      no data dir, release cache or signer_socket_dir that is, holds or sits
+      in another ({{ _gnosupervisor_path_overlaps }}), in a dir with several
+      nodes service names YAML reads as strings ({{ _gnosupervisor_bad_shared_names }}),
+      ansible-core 2.19 or later, and
       either gnosupervisor_image as name@sha256:<digest> or
       gnosupervisor_version as a full 40-character commit.
+
+# The same, resolved on the host (a link makes two spellings one dir), also
+# in check mode. -m: a path may not exist yet. Data dirs, then release
+# caches, then the signer socket dirs that are set.
+- name: Resolve the host's data dirs, caches and signer socket dirs
+  ansible.builtin.command:
+    argv: >-
+      {{ ['realpath', '-m', '--'] + _gnosupervisor_data_dirs + _gnosupervisor_cache_dirs
+         + (_gnosupervisor_socket_dirs | reject('equalto', '') | list) }}
+  register: _gnosupervisor_real_paths
+  changed_when: false
+  check_mode: false
+
+- name: Keep the resolved paths per node
+  vars:
+    _n: "{{ gnosupervisor_nodes | length }}"
+    _lines: "{{ _gnosupervisor_real_paths.stdout_lines }}"
+    _socks: "{{ _lines[(2 * (_n | int)) :] }}"
+  ansible.builtin.set_fact:
+    _gnosupervisor_real_data: "{{ _lines[: (_n | int)] }}"
+    _gnosupervisor_real_cache: "{{ _lines[(_n | int) : (2 * (_n | int))] }}"
+    # '' for a node without a socket dir.
+    _gnosupervisor_real_sockets: >-
+      {%- set out = [] -%}
+      {%- set k = namespace(i=0) -%}
+      {%- for sd in _gnosupervisor_socket_dirs -%}
+      {%- if sd | length > 0 -%}
+      {%- set _ = out.append(_socks[k.i]) -%}
+      {%- set k.i = k.i + 1 -%}
+      {%- else -%}
+      {%- set _ = out.append('') -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {{ out }}
+
+- name: Refuse data dirs that are, hold or sit in one another once resolved
+  vars:
+    _overlaps: >-
+      {%- set out = [] -%}
+      {%- for a in _gnosupervisor_real_data -%}
+      {%- set i = loop.index -%}
+      {%- for b in _gnosupervisor_real_data[i:] -%}
+      {%- if a == b or a.startswith(b ~ '/') or b.startswith(a ~ '/') -%}
+      {%- set _ = out.append(a ~ ' / ' ~ b) -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {%- endfor -%}
+      {{ out }}
+  ansible.builtin.assert:
+    that:
+      - _gnosupervisor_real_paths.stdout_lines | length
+        == 2 * (gnosupervisor_nodes | length) + (_gnosupervisor_socket_dirs | reject('equalto', '') | list | length)
+      - _overlaps | length == 0
+    fail_msg: >-
+      Two nodes' data dirs are the same dir, or one holds the other, once
+      links are resolved: {{ _overlaps }}. Give each node its own data dir.
 
 - name: Set the supervisor image reference
   ansible.builtin.set_fact:

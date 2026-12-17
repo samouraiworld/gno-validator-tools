@@ -154,12 +154,42 @@
 # _gnosupervisor_override_own: the file holds a block for this node (the
 # previous files run it under the supervisor). _gnosupervisor_override_others:
 # the blocks of the dir's other supervised nodes, kept as they are.
+# Service names compared as the file's parser reads them (a single-node file
+# written by the template does not quote them).
 - name: Split this node's block from the others
+  vars:
+    _key: "{{ (_gnosupervisor_n.service ~ ': 0') | from_yaml | list | first }}"
   ansible.builtin.set_fact:
-    _gnosupervisor_override_own: "{{ _gnosupervisor_n.service in _gnosupervisor_override_doc.services }}"
+    _gnosupervisor_override_own: "{{ _key in _gnosupervisor_override_doc.services }}"
     _gnosupervisor_override_others: >-
       {{ _gnosupervisor_override_doc.services | dict2items
-         | rejectattr('key', 'equalto', _gnosupervisor_n.service) | items2dict }}
+         | rejectattr('key', 'equalto', _key) | items2dict }}
+
+# A block is kept only for another node of this dir that the inventory lists
+# (any state): a block left by a node taken out of the inventory, or written
+# by hand, would otherwise stay in the file forever.
+- name: Refuse a block of a service the inventory does not list for this dir
+  vars:
+    _known: >-
+      {%- set out = [] -%}
+      {%- for nd in gnosupervisor_nodes -%}
+      {%- if (nd.dir | default('') | regex_replace('/+$', '')) == _gnosupervisor_n.dir
+            and nd.service | default('') != _gnosupervisor_n.service -%}
+      {%- set _ = out.append((nd.service ~ ': 0') | from_yaml | list | first) -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {{ out }}
+    _unknown: "{{ _gnosupervisor_override_others.keys() | reject('in', _known) | map('string') | list }}"
+  ansible.builtin.assert:
+    that:
+      - _unknown | length == 0
+    fail_msg: >-
+      {{ _gnosupervisor_override }} holds a block for {{ _unknown | join(', ') }},
+      which gnosupervisor_nodes does not list in {{ _gnosupervisor_n.dir }}. Add
+      that node back to gnosupervisor_nodes (state: absent rolls it back), or
+      by hand: put its plain image in .env if needed, delete its block from
+      the file (the whole file if no other block is left), then run
+      docker compose up -d --no-deps <service> in {{ _gnosupervisor_n.dir }}.
 
 # Kept in memory so that a failed run puts the previous ledger back.
 - name: Look for a ledger copy
@@ -363,6 +393,21 @@
           of 4 units). Remove them from this host (see
           roles/gnosupervisor/README.md "Not supported yet").
 
+# The autoheal units act host-wide, without the lock a validator would need
+# (see the validator checks above): they come back only once no validator
+# of the inventory runs under the supervisor.
+- name: Refuse putting the autoheal units back beside a supervised validator
+  ansible.builtin.assert:
+    that:
+      - not _gnosupervisor_timer_back | bool
+        or not _gnosupervisor_validator_present | bool
+        or gnosupervisor_allow_unguarded | bool
+    fail_msg: >-
+      {{ _gnosupervisor_n.dir }} {{ _gnosupervisor_n.service }}: heal goes off
+      here, which puts the Ansible autoheal units back, while
+      gnosupervisor_nodes lists a validator with state: present. Roll the
+      validator back first (state: absent), then run again.
+
 # Turning the timer back on needs a container recreated without --heal.
 - name: Refuse turning the autoheal timer back on without the recreate
   ansible.builtin.assert:
@@ -502,23 +547,70 @@
       loop_control:
         label: "{{ item.item }}"
 
-    # Resolved with the data dir before the widening check: it must exist.
-    - name: Look for the validator's signer socket dir
-      ansible.builtin.stat:
-        path: "{{ _gnosupervisor_n.signer_socket_dir }}"
-      register: _gnosupervisor_socket_stat
-      when: _gnosupervisor_n.signer_socket_dir | length > 0
+    # --- A validator's signer socket dir, mounted read-write -----------------------
+    # Resolved here, before any change: the widening check allows read-write
+    # this real path only. It must be a dir under the node's dir that holds
+    # nothing but sockets (no key, no file, no subdir), and neither be, hold
+    # nor sit in any node's data dir or release cache.
+    - name: Forget the previous node's signer socket dir
+      ansible.builtin.set_fact:
+        _gnosupervisor_socket_real: ""
 
-    - name: Fail if the signer socket dir is not a directory
-      ansible.builtin.assert:
-        that:
-          - _gnosupervisor_socket_stat.stat.isdir | default(false)
-        fail_msg: >-
-          {{ _gnosupervisor_n.dir }} {{ _gnosupervisor_n.service }}: signer_socket_dir
-          {{ _gnosupervisor_n.signer_socket_dir }} is not a directory. Set it to
-          the host dir docker-compose.yml mounts for the signer's socket
-          (e.g. <dir>/tmkms/run), or leave it empty.
+    - name: Check the signer socket dir
       when: _gnosupervisor_n.signer_socket_dir | length > 0
+      block:
+        - name: Resolve the signer socket dir and the node's dir
+          ansible.builtin.command:
+            argv: [realpath, --canonicalize-existing, --, "{{ _gnosupervisor_n.signer_socket_dir }}", "{{ _gnosupervisor_n.dir }}"]
+          register: _gnosupervisor_socket_paths
+          changed_when: false
+          check_mode: false
+
+        - name: Look at the resolved signer socket dir
+          ansible.builtin.stat:
+            path: "{{ _gnosupervisor_socket_paths.stdout_lines[0] }}"
+            follow: false
+            get_checksum: false
+          register: _gnosupervisor_socket_stat
+
+        - name: List what the signer socket dir holds besides sockets
+          ansible.builtin.command:
+            argv: [find, "{{ _gnosupervisor_socket_paths.stdout_lines[0] }}", -mindepth, "1", "!", -type, s]
+          register: _gnosupervisor_socket_other
+          changed_when: false
+          check_mode: false
+          when: _gnosupervisor_socket_stat.stat.isdir | default(false)
+
+        - name: Refuse a signer socket dir that exposes more than sockets
+          vars:
+            _real: "{{ _gnosupervisor_socket_paths.stdout_lines[0] }}"
+            _clash: >-
+              {%- set out = [] -%}
+              {%- for p in _gnosupervisor_real_data + _gnosupervisor_real_cache -%}
+              {%- if p == _real or p.startswith(_real ~ '/') or _real.startswith(p ~ '/') -%}
+              {%- set _ = out.append(p) -%}
+              {%- endif -%}
+              {%- endfor -%}
+              {{ out }}
+          ansible.builtin.assert:
+            that:
+              - _gnosupervisor_socket_paths.stdout_lines | length == 2
+              - _gnosupervisor_socket_stat.stat.isdir | default(false)
+              - _gnosupervisor_socket_other.stdout | default('x') | length == 0
+              - _real.startswith(_gnosupervisor_socket_paths.stdout_lines[1] ~ '/')
+              - _clash | length == 0
+            fail_msg: >-
+              {{ _gnosupervisor_n.dir }} {{ _gnosupervisor_n.service }}: signer_socket_dir
+              {{ _gnosupervisor_n.signer_socket_dir }} (resolved: {{ _real }}) must be a
+              dir under {{ _gnosupervisor_n.dir }} that holds sockets only (found:
+              {{ _gnosupervisor_socket_other.stdout_lines | default([]) | join(', ') | truncate(200) }})
+              and neither be, hold nor sit in a data dir or release cache of this
+              host ({{ _clash | join(', ') }}). Point it at the dir of the signer's
+              socket (e.g. <dir>/tmkms/run), never at the signer's own dir.
+
+        - name: Keep the resolved signer socket dir
+          ansible.builtin.set_fact:
+            _gnosupervisor_socket_real: "{{ _gnosupervisor_socket_paths.stdout_lines[0] }}"
 
     - name: Read the node's config.toml
       ansible.builtin.command:
@@ -968,19 +1060,36 @@
 
     # Other supervised nodes in the dir: their blocks as read from the file,
     # this node's block as the template renders it, in one form that does not
-    # depend on which node writes it (a rerun of any node changes nothing).
-    # A block written by the single-node template keeps its settings here:
+    # depend on which node writes it (a rerun of any node changes nothing):
+    # JSON with sorted keys under the comment header. JSON is YAML that
+    # compose reads, and every string stays a string, whatever it holds. A
+    # block written by the single-node template keeps its settings here:
     # compose does not recreate a container for a change of form.
-    - name: Render the compose override with the dir's other supervised nodes
+    - name: Work out the override with the dir's other supervised nodes
       vars:
         _own: >-
           {{ (lookup('ansible.builtin.template', 'docker-compose.override.yml.j2') | from_yaml)
              .services[_gnosupervisor_n.service] }}
+      ansible.builtin.set_fact:
+        _gnosupervisor_override_data: "{{ {'services': _gnosupervisor_override_others | combine({_gnosupervisor_n.service: _own})} }}"
+      when:
+        - _gnosupervisor_n.state == 'present'
+        - _gnosupervisor_override_others | length > 0
+
+    # What the next run parses must be what is written.
+    - name: Refuse an override that does not read back as written
+      ansible.builtin.assert:
+        that:
+          - (_gnosupervisor_override_data | to_nice_json(indent=2, sort_keys=true) | from_yaml) == _gnosupervisor_override_data
+        fail_msg: "{{ _gnosupervisor_override }}: the merged services do not read back as written."
+      when:
+        - _gnosupervisor_n.state == 'present'
+        - _gnosupervisor_override_others | length > 0
+
+    - name: Render the compose override with the dir's other supervised nodes
       ansible.builtin.copy:
         dest: "{{ _gnosupervisor_override }}"
-        content: "{{ _gnosupervisor_override_multi_header }}\n{{ {'services': _gnosupervisor_override_others
-                     | combine({_gnosupervisor_n.service: _own})}
-                     | to_nice_yaml(indent=2, width=1000000, sort_keys=true) }}"
+        content: "{{ _gnosupervisor_override_multi_header }}\n{{ _gnosupervisor_override_data | to_nice_json(indent=2, sort_keys=true) }}\n"
         owner: root
         group: root
         mode: "0640"
@@ -999,14 +1108,10 @@
         - not ansible_check_mode
 
     # compose prints mount sources resolved: a dir reached through a link is
-    # compared by its real path too. Then a validator's signer socket dir, if
-    # set (4th line).
+    # compared by its real path too.
     - name: Resolve the node's dir, data dir and cache
       ansible.builtin.command:
-        argv: >-
-          {{ ['realpath', '--canonicalize-existing', '--',
-              _gnosupervisor_n.dir, _gnosupervisor_n.data_dir, _gnosupervisor_n.cache_dir]
-             + ([_gnosupervisor_n.signer_socket_dir] if _gnosupervisor_n.signer_socket_dir | length > 0 else []) }}
+        argv: [realpath, --canonicalize-existing, --, "{{ _gnosupervisor_n.dir }}", "{{ _gnosupervisor_n.data_dir }}", "{{ _gnosupervisor_n.cache_dir }}"]
       register: _gnosupervisor_real
       changed_when: false
       check_mode: false
@@ -1027,6 +1132,29 @@
         - _gnosupervisor_n.state == 'present'
         - not ansible_check_mode
 
+    # Read-only bind mounts resolved (in their order in the merged config):
+    # none may reach another node's data dir or any signer socket dir.
+    - name: Resolve the read-only mount sources
+      vars:
+        _svc: "{{ (_gnosupervisor_merged.stdout | from_json).services[_gnosupervisor_n.service] }}"
+        _ro: >-
+          {%- set out = [] -%}
+          {%- for v in _svc.volumes | default([]) -%}
+          {%- if v.type | default('') == 'bind' and v.read_only | default(false) | bool -%}
+          {%- set _ = out.append(v.source | default('') | string) -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {{ out }}
+      ansible.builtin.command:
+        argv: "{{ ['realpath', '-m', '--'] + _ro }}"
+      register: _gnosupervisor_ro_real
+      changed_when: false
+      check_mode: false
+      when:
+        - _gnosupervisor_n.state == 'present'
+        - not ansible_check_mode
+        - _ro | length > 0
+
     # compose merges docker-compose.yml into the override: lists add up and
     # keys the override does not set stay. What runs must be what this file
     # says: only SETUID/SETGID added back, nothing that widens the container.
@@ -1038,20 +1166,41 @@
         _sec: "{{ _svc.security_opt | default([]) | map('string') | list }}"
         # gnoland runs as root: it can write any root-owned file mounted
         # read-write. Read-write: the data dir and the release cache only,
-        # and a validator's signer socket dir when set; read-only: files
-        # under the node's dir only.
-        _sock: "{{ _gnosupervisor_n.signer_socket_dir | length > 0 }}"
+        # and a validator's signer socket dir (its real path, checked before
+        # any change) when set; read-only: files under the node's dir only,
+        # never in another node's data dir or in a signer socket dir.
+        _off_limits: >-
+          {%- set out = [] -%}
+          {%- for p in _gnosupervisor_real_data -%}
+          {%- if loop.index0 != _gnosupervisor_node_index | int -%}
+          {%- set _ = out.append(p) -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {{ out + (_gnosupervisor_real_sockets | reject('equalto', '') | list) }}
         _bad_vols: >-
           {%- set bad = [] -%}
           {%- set real = _gnosupervisor_real.stdout_lines -%}
+          {%- set ro_real = _gnosupervisor_ro_real.stdout_lines | default([]) -%}
+          {%- set k = namespace(i=0) -%}
           {%- set rw_ok = [_gnosupervisor_n.data_dir, _gnosupervisor_n.cache_dir, real[1], real[2]]
-                          + ([_gnosupervisor_n.signer_socket_dir, real[3]] if _sock | bool else []) -%}
+                          + ([_gnosupervisor_socket_real] if _gnosupervisor_socket_real | length > 0 else []) -%}
           {%- for v in _svc.volumes | default([]) -%}
           {%- set src = v.source | default('') | string -%}
           {%- set ro = v.read_only | default(false) | bool -%}
+          {%- set r = namespace(src='', hit=false) -%}
+          {%- if v.type | default('') == 'bind' and ro -%}
+          {%- set r.src = ro_real[k.i] | default('') -%}
+          {%- set k.i = k.i + 1 -%}
+          {%- for p in _off_limits -%}
+          {%- if r.src == p or r.src.startswith(p ~ '/') -%}
+          {%- set r.hit = true -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {%- endif -%}
           {%- if v.type | default('') != 'bind' or '/..' in src
                 or (not ro and src not in rw_ok)
-                or (ro and not (src.startswith(_gnosupervisor_n.dir ~ '/') or src.startswith(real[0] ~ '/'))) -%}
+                or (ro and not (src.startswith(_gnosupervisor_n.dir ~ '/') or src.startswith(real[0] ~ '/')))
+                or (ro and (r.src == '' or r.hit)) -%}
           {%- set _ = bad.append((v.type | default('?')) ~ ' ' ~ src ~ ':' ~ (v.target | default('?')) ~ (':ro' if ro else ':rw')) -%}
           {%- endif -%}
           {%- endfor -%}
@@ -1075,14 +1224,6 @@
           - _svc.pids_limit | default(0) | int == gnosupervisor_pids_limit | int
           - _svc.read_only | default(false) | bool
           - _svc.user | default('') == '0:0'
-          # The socket dir resolved (a link could point it anywhere): still
-          # under the node's dir, apart from the data dir.
-          - not _sock | bool
-            or (_gnosupervisor_real.stdout_lines | length == 4
-                and _gnosupervisor_real.stdout_lines[3].startswith(_gnosupervisor_real.stdout_lines[0] ~ '/')
-                and _gnosupervisor_real.stdout_lines[3] != _gnosupervisor_real.stdout_lines[1]
-                and not _gnosupervisor_real.stdout_lines[3].startswith(_gnosupervisor_real.stdout_lines[1] ~ '/')
-                and not _gnosupervisor_real.stdout_lines[1].startswith(_gnosupervisor_real.stdout_lines[3] ~ '/'))
         fail_msg: >-
           {{ _gnosupervisor_n.dir }}/docker-compose.yml widens the {{ _gnosupervisor_n.service }}
           container once merged with the override (privileged, capabilities
@@ -1090,10 +1231,9 @@
           namespaces {{ _shared }}, devices, volumes_from, group_add, sysctls,
           runtime, cgroup_parent, mounts {{ _bad_vols }} (read-write: the data
           dir and the cache only, and signer_socket_dir; read-only: files
-          under the node's dir), or a different pids_limit, read_only or
-          user), or signer_socket_dir resolves outside the node's dir or
-          into or around its data dir. Remove that setting from the service
-          in docker-compose.yml.
+          under the node's dir, outside other nodes' data dirs and signer
+          socket dirs), or a different pids_limit, read_only or user). Remove
+          that setting from the service in docker-compose.yml.
       when:
         - _gnosupervisor_n.state == 'present'
         - not ansible_check_mode
@@ -1120,11 +1260,23 @@
     # that node's next run writes it back in the single-node form, with the
     # same settings, so compose does not recreate it). A file without this
     # node's block is left as it is.
+    - name: Refuse an override that does not read back as written (other nodes stay)
+      vars:
+        _left: "{{ {'services': _gnosupervisor_override_others} }}"
+      ansible.builtin.assert:
+        that:
+          - (_left | to_nice_json(indent=2, sort_keys=true) | from_yaml) == _left
+        fail_msg: "{{ _gnosupervisor_override }}: the services left do not read back as written."
+      when:
+        - _gnosupervisor_n.state == 'absent'
+        - _gnosupervisor_override_own | bool
+        - _gnosupervisor_override_others | length > 0
+
     - name: Remove this node's block from the compose override (other nodes stay)
       ansible.builtin.copy:
         dest: "{{ _gnosupervisor_override }}"
         content: "{{ _gnosupervisor_override_multi_header }}\n{{ {'services': _gnosupervisor_override_others}
-                     | to_nice_yaml(indent=2, width=1000000, sort_keys=true) }}"
+                     | to_nice_json(indent=2, sort_keys=true) }}\n"
         owner: root
         group: root
         mode: "0640"
