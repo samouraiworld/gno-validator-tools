@@ -147,7 +147,9 @@ _gnosupervisor_signer_py: |
                   if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
                       v = v[1:-1].strip()
                   if v and v.lower() != "none":
-                      found.setdefault(name, v)
+                      if name in found:
+                          sys.exit("config.toml: " + name + " set twice (keys that differ only in case)")
+                      found[name] = v
           print(json.dumps({"signers": sorted(found), "addresses": found}))
           sys.exit(0)
       print("signer" if any(str(v or "").strip() for v in rs + tl) else "none")
