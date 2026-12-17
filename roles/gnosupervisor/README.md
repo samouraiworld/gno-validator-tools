@@ -21,8 +21,12 @@ Per host (`gnosupervisor_enabled: true` and `gnosupervisor_nodes`):
 0. Checks the host prerequisites of the release check (see "Release check
    sandbox"): Landlock in `/sys/kernel/security/lsm`, and Docker running with
    its seccomp profile and without userns-remap (`docker info`). A host
-   without them fails before any change. Two nodes of a host need deploy dirs
-   with distinct last components (compose names its project after it).
+   without them fails before any change. Distinct deploy dirs of a host need
+   distinct last components (compose names its project after it). Several
+   nodes may share one dir (e.g. `sentry` and `validator` in
+   `compose/validator-sentry-tmkms/`): each `dir` and `service` pair once,
+   each data dir once (set `data_dir`: the default `<dir>/gnoland-data` would
+   be shared), each `metrics_bind` once.
 1. Builds the supervisor image on the host from a pinned commit
    (`gnosupervisor_version`, `deploy/Dockerfile`), with the tag
    `gnosupervisor:<commit>`. If the tag already exists with the same
@@ -40,6 +44,11 @@ Per host (`gnosupervisor_enabled: true` and `gnosupervisor_nodes`):
    - checks the node is deployed and that its `gnoland-data/config/config.toml`
      is one the supervisor runs: pebbledb, `halt_height = 0`,
      `skip_upgrade_height = 0`, RPC on TCP port 26657;
+   - admits a validator only under the conditions of "Not supported yet"
+     (admission checks at each run, not a runtime interlock):
+     `heal: false`, `prepare_only: true`, `snapshot_restore: false`, no
+     snapshot, autoheal or restore script in its dir, no snapshot or autoheal
+     unit on the host, and exactly one external signer in its `config.toml`;
    - refuses a node declared `sentry` or `snapshotter` that signs, whatever
      its labels say: its `config.toml` sets a remote signer
      (`consensus.priv_validator.remote_signer.server_address`, or
@@ -58,10 +67,17 @@ Per host (`gnosupervisor_enabled: true` and `gnosupervisor_nodes`):
      devices, `seccomp`/`apparmor` options, shared namespaces, `volumes_from`,
      `sysctls` and the like, another `pids_limit`, `read_only` or user). gnoland
      runs as root, so the only read-write mounts allowed are the data dir and
-     the release cache; read-only mounts must be files under the node's dir;
+     the release cache (and a validator's `signer_socket_dir`, the signer's
+     socket dir, when set); read-only mounts must be files under the node's
+     dir, neither in nor around another node's data dir, a signer socket dir
+     or the dir that holds it (the signer's own dir, unless it is a deploy
+     dir);
    - downloads the upgrade ledger from a pinned gno commit and checks its sha256;
    - creates `gnosupervisor.env` (mode 0600, empty) if it is missing;
-   - renders the override, checks it with `docker compose config`, then runs
+   - renders its block of the override (the file holds one block per
+     supervised service of the dir; the node's run rewrites its own block
+     and writes the others as it finds them in the file; see "Several nodes
+     in one dir"), checks it with `docker compose config`, then runs
      `docker compose up -d --no-deps <service>`. Compose recreates the container
      when the override, the image or the ledger changed (the ledger's sha256 is
      a label), and leaves it alone otherwise. Just before, it refuses when the
@@ -88,13 +104,16 @@ Per host (`gnosupervisor_enabled: true` and `gnosupervisor_nodes`):
      supervisor does not heal, nor in place beside one it heals.
    - on any failure after a change, puts the previous override back, and the
      previous ledger if the previous override was made for it (a copy that
-     failed the pin stays replaced). It brings the container back to them if
-     it was running or the run had recreated it; a container that was not
-     running stays not running. If the run was putting the autoheal units
+     failed the pin stays replaced). It brings the container back to them
+     only if the run had brought it in line (`docker compose up`); a
+     container the run never recreated keeps running the previous files, so
+     a refused `docker-compose.yml` is never applied by the rescue. A
+     container that was not running stays not running. If the run was putting the autoheal units
      back, it retires them again once the container heals again, and says so
      when it cannot.
-4. For each node with `state: absent`: removes the override, recreates the
-   container with its plain image, then removes the ledger copy. A failure
+4. For each node with `state: absent`: removes its block of the override (the
+   file when no other block is left), recreates the container with its plain
+   image, then removes the ledger copy if no other block is left. A failure
    puts the override and the ledger back, as above. It refuses
    during a switch or a restore, and, unless the node has
    `plain_image_confirmed: true`, when the supervisor's state file records a
@@ -136,7 +155,50 @@ Before it uses a release, the supervisor runs the downloaded `gnoland` once
   (`halt-not-ready`).
 
 The role refuses to replace a `docker-compose.override.yml` it did not write,
-or a `gnosupervisor-upgrades.json` that is not a regular file, and accepts one supervised node per deploy dir (one override file per dir).
+or a `gnosupervisor-upgrades.json` that is not a regular file.
+
+## Several nodes in one dir
+
+Several services of one deploy dir can run under the supervisor, for example
+`sentry` and `validator` in `compose/validator-sentry-tmkms/`. Each node gets
+its own supervisor, release cache, release check uid and data dir (set
+`data_dir` on each: the default `<dir>/gnoland-data` would be shared, which the
+role refuses). No data dir, release cache or `signer_socket_dir` of the host
+may be, hold or sit in another, as written and (data dirs) once links are
+resolved. In a shared dir, service names must read as strings in YAML (not
+`yes`, `on`, `null`, `123`, `1e3` and the like).
+
+- One override file per dir, one block per supervised service. A node's run
+  rewrites only its own block and writes the others exactly as it finds them
+  in the file: a node whose checks fail never puts another node's new
+  settings in place, and its rescue puts the whole previous file back.
+- With one block, the file is the template's output as it is. With several,
+  it is a header (with the role's marker) and the blocks as JSON with sorted
+  keys, without comments (JSON is YAML that compose reads, and its strings
+  stay strings): every node's run writes the same bytes, so a rerun changes
+  nothing. Going from one form to the other changes no setting of
+  the blocks already there: compose does not recreate their containers.
+- `state: absent` on one node removes its block only; the file goes with the
+  last block. One block left stays in the several-node form until that
+  node's next run writes it back in the single-node form (same settings, no
+  recreate).
+- The ledger copy (`gnosupervisor-upgrades.json`) and `gnosupervisor.env` are
+  shared by the dir's nodes. The ledger pin is host-wide, so every node asks
+  for the same content; the copy goes with the last block. A new ledger
+  written during one node's run does not reach another node's running
+  container (the role replaces the file by a rename, and a single-file bind
+  mount keeps the file it was started with): that container is recreated by
+  its own node's run, whose ledger-sha256 label changed.
+- Each node's run acts on its own service only (`docker compose up --no-deps
+  <service>`).
+- A block is kept only for a service that `gnosupervisor_nodes` lists in the
+  same dir (any state). A block of a node taken out of the inventory, or
+  written by hand, fails the run before any change: list the node again
+  (`state: absent` rolls it back), or delete its block by hand (the file if
+  no block is left) and run `docker compose up -d --no-deps <service>`.
+- While `gnosupervisor_nodes` lists a validator with `state: present`, the
+  role refuses to put the Ansible autoheal units back (heal going off on a
+  node they healed): roll the validator back first.
 
 ## One healer per node
 
@@ -204,7 +266,7 @@ The full list, with comments, is in `defaults/main.yml`. Set them per host
 | `gnosupervisor_image` | `""` | published image `name@sha256:…` instead of a local build |
 | `gnosupervisor_ledger_gno_commit` / `gnosupervisor_ledger_sha256` | required | pinned upgrade ledger; set both together |
 | `gnosupervisor_recreate` | `true` | run `docker compose up -d` for each node |
-| `gnosupervisor_allow_unguarded` | `false` | lifts the refusal of a validator; tests only (see "Not supported yet") |
+| `gnosupervisor_allow_unguarded` | `false` | lifts the validator conditions; tests only (see "Not supported yet") |
 | `gnosupervisor_pids_limit` | `512` | task limit of each supervised container (512 or more) |
 | `gnosupervisor_ready_timeout` | `300` | seconds to wait after a recreate for the supervisor to start gnoland |
 | `gnosupervisor_gnoland_args` | as the plain entrypoint | flags after `--` for `gnoland start` |
@@ -214,20 +276,21 @@ Keys of a `gnosupervisor_nodes` entry:
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `service` | required | compose service name (`sentry`, `validator`, `snapshotter`) |
-| `dir` | required | the node's deploy dir (holds its `docker-compose.yml`); one node per dir |
+| `dir` | required | the node's deploy dir (holds its `docker-compose.yml`); several services of one dir may be supervised (see "Several nodes in one dir") |
 | `role` | required | `sentry`, `snapshotter` or `validator`; `validator` exactly for the `validator` service |
 | `state` | `present` | `absent`: back to the plain setup |
-| `data_dir` | `<dir>/gnoland-data` | in `compose/validator-sentry-tmkms/`: `<dir>/sentry/gnoland-data` or `<dir>/validator/gnoland-data` |
+| `data_dir` | `<dir>/gnoland-data` | in `compose/validator-sentry-tmkms/`: `<dir>/sentry/gnoland-data` or `<dir>/validator/gnoland-data`; one node per data dir |
 | `prepare_only` | `true` | at a halt, prepare and stop; the operator switches; `false` on the autoheal timer's node needs `heal: true` |
 | `heal` | `false` | the supervisor restarts the node when it is stuck; retires the autoheal units if they heal this node |
 | `snapshot_restore` | `false` | sentry with `heal: true` only: restore a snapshot when a restart does not unstick the node |
 | `snapshot_source` | `""` | `https://` URL of the snapshots (host, port, path); empty: the supervisor's default, `https://snapshots.gno.land` |
 | `trusted_peers` | `""` | peer IDs whose heights count for heal |
 | `node_name` | `<host>-<service>` | the node's name in alerts |
-| `metrics_bind` | `""` | `127.0.0.1:<port>` to publish Prometheus metrics (localhost only: docker ports bypass ufw) |
+| `metrics_bind` | `""` | `127.0.0.1:<port>` to publish Prometheus metrics (localhost only: docker ports bypass ufw); one node per address |
 | `stuck_after`, `max_restarts_per_hour` | `10m`, `3` | heal settings (at least `1m` and `1`) |
 | `missed_blocks_alert`, `downtime_alert_after` | `20`, `5m` | validator alerts |
-| `allow_validator` | `false` | must be `true` for `role: validator` (not supported yet) |
+| `allow_validator` | `false` | must be `true` for `role: validator` (see "Not supported yet") |
+| `signer_socket_dir` | `""` | validator only: the host dir under `dir` that `docker-compose.yml` mounts read-write for the external signer's unix socket (e.g. `<dir>/tmkms/run`, never `<dir>/tmkms`, which holds its keys); it must hold sockets only (no file, no subdir), and its real path must stay under `dir` and neither be, hold nor sit in any data dir or release cache of the host; that real path is allowed read-write besides the data dir and the cache |
 | `version_check_user` | `n:n`, n in 61000-61183 from dir and service | `uid:gid` of the release check, one per node; never 0, 65534 or 61184-65519, no host user, group or process |
 | `not_signing_confirmed` | `false` | a sentry or snapshotter whose container does not run: `true` once you know it holds no validator key |
 | `extra_args` | `[]` | more `gnosupervisor run` flags, each `--name=value`, only `--platform`, `--registry`, `--max-restarts`, `--poll-interval`, `--halt-confirm-after`, `--restore-after`, `--max-restores-per-day`, `--restore-confirm-after`, `--backups-keep`, `--min-free-after-restore`, `--continue-after-halt`, `--max-plausible-gap`, `--max-restore-regression`, `--snapshot-expand-ratio` (not `--stop-timeout`: `stop_grace_period` is 75 s) |
@@ -245,6 +308,23 @@ gnosupervisor_ledger_gno_commit: "<gno commit whose ledger records every halt cr
 gnosupervisor_ledger_sha256: "<sha256 of that upgrades.json>"
 gnosupervisor_nodes:
   - { service: snapshotter, dir: /root/gnoland1-snapshotter, role: snapshotter }
+```
+
+Sentry and validator of one `compose/validator-sentry-tmkms/` dir (the
+validator signs through tmkms, whose socket dir the compose file mounts):
+
+```yaml
+gnosupervisor_nodes:
+  - service: sentry
+    dir: /srv/gno
+    role: sentry
+    data_dir: /srv/gno/sentry/gnoland-data
+  - service: validator
+    dir: /srv/gno
+    role: validator
+    allow_validator: true
+    data_dir: /srv/gno/validator/gnoland-data
+    signer_socket_dir: /srv/gno/tmkms/run
 ```
 
 ## Rollout (design spec 6.1)
@@ -268,9 +348,10 @@ the node past a halt its ledger does not know.
    node"). This retires that host's Ansible autoheal units. Heal needs trusted
    peers: the sentry's `persistent_peers` count, or set `trusted_peers`.
 5. **Validator last**, after one successful halt on the other nodes:
-   `role: validator`, `allow_validator: true`, and `data_dir` for the nested
-   layout. The supervisor never starts or stops tmkms. **Not supported yet**:
-   see below.
+   `role: validator`, `allow_validator: true`, `data_dir` for the nested
+   layout and `signer_socket_dir` if its signer's socket dir is mounted, in
+   prepare-only, under the conditions of "Not supported yet" below. The
+   supervisor never starts or stops tmkms.
 
 Each step:
 
@@ -281,13 +362,37 @@ ansible-playbook -i inventory.yaml install-gnosupervisor.yml --limit <host>
 
 ## Not supported yet
 
-The role refuses a validator (`role: validator`) until one lock is shared by
-this role, `snapshot.sh`, `autoheal.sh` and `restore.sh`. Today the role pauses
-the timers, which does not stop a run started by hand or a timer started again
-by a reboot during the run. The supervisor never restores a validator on its
-own either: heal alerts `heal-restore-proposed` and the operator decides.
+No lock is shared yet by the supervisor, this role, `snapshot.sh`,
+`autoheal.sh` and `restore.sh`. Today the role pauses the timers, which does
+not stop a run started by hand or a timer started again by a reboot during
+the run. So the role admits a validator (`role: validator`) only when, at
+the time of the playbook run, it finds nothing installed that could act on
+it without that lock, and refuses it otherwise, naming the dir, the service
+and the reason. These are admission checks, run at each playbook run, not a
+runtime interlock: they do not prove that the validator cannot sign twice,
+and nothing stops a change made on the host after the run.
 
-`gnosupervisor_allow_unguarded: true` lifts the refusal, for tests on a
+- `heal: false`, `prepare_only: true` and `snapshot_restore: false`: the
+  supervisor never restarts, restores or switches it on its own; at a halt it
+  stops and the operator switches.
+- No `snapshot.sh`, `autoheal.sh`, `restore.sh` or `check-stuck.sh` in its dir
+  (roles/snapshotter, roles/autoheal; on a shared dir that includes the
+  sentry's autoheal), and no `gno-snapshot` or `gno-autoheal-check` timer or
+  service on the host at all: not in `/etc/systemd/system`, not known to
+  systemd (any load state but `not-found`, masked included), not parked by
+  this role.
+- Its `config.toml` sets exactly one external signer:
+  `consensus.priv_validator.remote_signer.server_address` (gnokms) or
+  `consensus.priv_validator.tmkms_listener.listen_addr` (tmkms), set to an
+  address (not empty, not `none`). None (a local key) or both is refused.
+- A signer on a unix socket (`unix:///<path>`) needs `signer_socket_dir`, and
+  the merged compose config must bind it read-write exactly once, on the
+  socket's dir (`dirname <path>`). A `tcp://` signer needs no mount.
+
+The supervisor never restores a validator on its own either: heal alerts
+`heal-restore-proposed` and the operator decides.
+
+`gnosupervisor_allow_unguarded: true` lifts these conditions, for tests on a
 throwaway host only.
 
 ## At a halt (prepare-only)
@@ -312,12 +417,21 @@ would be restarted every hour.
 they take the data dir lock. For a failed switch or a crash loop, run `resume`
 the same way. Details: gno-node-supervisor `README.md` and `docs/heal.md`.
 
+With several supervised nodes in one dir (sentry and validator), each
+supervisor stops only its own node at the halt. Run the commands above once
+per service, naming it: switching the sentry does not switch the validator.
+
 ## Rollback to the plain setup
 
 Set `state: absent` on the node and run the playbook again. The role removes the
-override, recreates the container with the image in `.env` (`IMAGES=`), removes
-the ledger copy, and puts the autoheal units back if it had retired them
-(enabled if they were).
+node's block of the override (the file with the last block), recreates the
+container with the image in `.env` (`IMAGES=`), removes the ledger copy if no
+other block is left, and puts the autoheal units back if it had retired them
+(enabled if they were). With several nodes in one dir, the others keep
+running under the supervisor. `IMAGES=` in the dir's shared `.env` is the plain
+image of every service of the dir the supervisor does not run: set it for
+the node you roll back without breaking the others. The role never reads or
+writes `.env`.
 `gnosupervisor.env`, the release cache (`/var/cache/gnosupervisor/`) and the
 supervisor's state file in `gnoland-data` stay on the host. The plain node
 ignores them.
@@ -333,6 +447,26 @@ rollback: set `IMAGES=` to the release the node must run
 switch or a restore.
 
 ## Limits
+
+- No lock between two playbook runs on the same host: run one at a time.
+- In check mode, two nodes of one dir that both change in the same run each
+  show their diff against the file on disk, not the combined file.
+- After one node of a dir is removed, the remaining node's next run rewrites
+  the override in the single-node form: reported as changed, no recreate.
+- `gnosupervisor.env` is shared by the nodes of a dir: its webhook reaches
+  every supervised container of the dir.
+- A ledger pin change replaces the shared ledger copy. Another node's running
+  container keeps the old file until its own run recreates it, but a Docker
+  restart in between reads the new file. The ledger is append-only and
+  pinned by sha256: a container that reads a newer pinned copy after a
+  Docker restart sees a superset of its own ledger.
+- The role detects only the fixed unit and script names
+  (`gno-snapshot.*`, `gno-autoheal-check.*`, `snapshot.sh`, `autoheal.sh`,
+  `restore.sh`, `check-stuck.sh`): instantiated units and cron jobs are not
+  seen.
+- The validator keeps `priv_validator_key.json` in its data dir, because the
+  signer's setup reads it there. The signer guard checks `config.toml` only
+  when the role runs.
 
 - After any run of roles/autoheal (`install-autoheal.yml`), run
   `install-gnosupervisor.yml` again on that host: roles/autoheal installs the
