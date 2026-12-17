@@ -44,7 +44,8 @@ Per host (`gnosupervisor_enabled: true` and `gnosupervisor_nodes`):
    - checks the node is deployed and that its `gnoland-data/config/config.toml`
      is one the supervisor runs: pebbledb, `halt_height = 0`,
      `skip_upgrade_height = 0`, RPC on TCP port 26657;
-   - accepts a validator only under the conditions of "Not supported yet":
+   - admits a validator only under the conditions of "Not supported yet"
+     (admission checks at each run, not a runtime interlock):
      `heal: false`, `prepare_only: true`, `snapshot_restore: false`, no
      snapshot, autoheal or restore script in its dir, no snapshot or autoheal
      unit on the host, and exactly one external signer in its `config.toml`;
@@ -362,9 +363,12 @@ ansible-playbook -i inventory.yaml install-gnosupervisor.yml --limit <host>
 No lock is shared yet by the supervisor, this role, `snapshot.sh`,
 `autoheal.sh` and `restore.sh`. Today the role pauses the timers, which does
 not stop a run started by hand or a timer started again by a reboot during
-the run. So the role accepts a validator (`role: validator`) only where
-nothing can act on it without that lock, and refuses it otherwise, naming the
-dir, the service and the reason:
+the run. So the role admits a validator (`role: validator`) only when, at
+the time of the playbook run, it finds nothing installed that could act on
+it without that lock, and refuses it otherwise, naming the dir, the service
+and the reason. These are admission checks, run at each playbook run, not a
+runtime interlock: they do not prove that the validator cannot sign twice,
+and nothing stops a change made on the host after the run.
 
 - `heal: false`, `prepare_only: true` and `snapshot_restore: false`: the
   supervisor never restarts, restores or switches it on its own; at a halt it
@@ -379,6 +383,9 @@ dir, the service and the reason:
   `consensus.priv_validator.remote_signer.server_address` (gnokms) or
   `consensus.priv_validator.tmkms_listener.listen_addr` (tmkms), set to an
   address (not empty, not `none`). None (a local key) or both is refused.
+- A signer on a unix socket (`unix:///<path>`) needs `signer_socket_dir`, and
+  the merged compose config must bind it read-write exactly once, on the
+  socket's dir (`dirname <path>`). A `tcp://` signer needs no mount.
 
 The supervisor never restores a validator on its own either: heal alerts
 `heal-restore-proposed` and the operator decides.
@@ -448,7 +455,9 @@ switch or a restore.
   every supervised container of the dir.
 - A ledger pin change replaces the shared ledger copy. Another node's running
   container keeps the old file until its own run recreates it, but a Docker
-  restart in between reads the new file.
+  restart in between reads the new file. The ledger is append-only and
+  pinned by sha256: a container that reads a newer pinned copy after a
+  Docker restart sees a superset of its own ledger.
 - The role detects only the fixed unit and script names
   (`gno-snapshot.*`, `gno-autoheal-check.*`, `snapshot.sh`, `autoheal.sh`,
   `restore.sh`, `check-stuck.sh`): instantiated units and cron jobs are not

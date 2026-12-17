@@ -309,10 +309,11 @@
     _gnosupervisor_timer_off: "{{ _heals_this | bool and _supervisor_heals | bool }}"
     _gnosupervisor_timer_back: "{{ _heals_this | bool and _marker_is_ours | bool and not _supervisor_heals | bool }}"
 
-# --- A validator only where nothing else acts on it ----------------------------------
+# --- A validator only where nothing else is set up to act on it --------------------
 # No lock is shared yet between the supervisor and the snapshot, autoheal and
-# restore scripts (README.md "Not supported yet"). A validator is accepted
-# only where nothing can act on it without that lock: the supervisor neither
+# restore scripts (README.md "Not supported yet"). These are admission checks,
+# run at each playbook run, not a runtime interlock. A validator is accepted
+# only where nothing found by them can act on it without that lock: the supervisor neither
 # heals nor restores it and never switches it on its own (prepare-only), no
 # snapshot, autoheal or restore script sits in its dir, and no snapshot or
 # autoheal unit exists on the host at all (installed, loaded, or parked by
@@ -708,6 +709,28 @@
           consensus.priv_validator.remote_signer.server_address (gnokms) and
           consensus.priv_validator.tmkms_listener.listen_addr (tmkms), set to
           an address (not empty, not "none").
+      when:
+        - _gnosupervisor_n.role == 'validator'
+        - not gnosupervisor_allow_unguarded | bool
+
+    # A signer on a unix socket reaches the node only through a bind mount
+    # of its socket dir: that dir must be the node's signer_socket_dir (its
+    # mount is checked once the override is rendered). A tcp:// signer, on
+    # this host or another, needs no mount.
+    - name: Refuse a unix socket signer without signer_socket_dir
+      vars:
+        _sig: "{{ _gnosupervisor_val_signer.stdout | from_json }}"
+        _addr: "{{ _sig.addresses[_sig.signers[0]] | string }}"
+      ansible.builtin.assert:
+        that:
+          - _addr is not match('unix', ignorecase=true)
+            or (_addr is match('^unix:///[^\s]*[^/\s]$') and _gnosupervisor_n.signer_socket_dir | length > 0)
+        fail_msg: >-
+          {{ _gnosupervisor_n.dir }} {{ _gnosupervisor_n.service }}: config.toml
+          signs through {{ _sig.signers[0] }} at {{ _addr }}. A unix socket
+          signer needs the address as unix:///<absolute path of the socket>
+          and signer_socket_dir set to the host dir docker-compose.yml mounts
+          on the socket's dir.
       when:
         - _gnosupervisor_n.role == 'validator'
         - not gnosupervisor_allow_unguarded | bool
@@ -1252,6 +1275,49 @@
       when:
         - _gnosupervisor_n.state == 'present'
         - not ansible_check_mode
+
+    # A validator signing over a unix socket: the merged config must mount
+    # signer_socket_dir (its real path, checked before any change) read-write
+    # exactly once, on the dir of the socket config.toml names. Then the
+    # socket gnoland listens on is the one the signer dials. Mount sources are
+    # read-write only if allowed above, so the source compared is resolved.
+    - name: Refuse a unix socket signer the merged config does not bind
+      vars:
+        _svc: "{{ (_gnosupervisor_merged.stdout | from_json).services[_gnosupervisor_n.service] }}"
+        _sig: "{{ _gnosupervisor_val_signer.stdout | from_json }}"
+        _addr: "{{ _sig.addresses[_sig.signers[0]] | string }}"
+        _want: "{{ _addr[7:] | dirname }}"
+        _binds: >-
+          {%- set out = [] -%}
+          {%- for v in _svc.volumes | default([]) -%}
+          {%- if v.type | default('') == 'bind' and not v.read_only | default(false) | bool
+                and _gnosupervisor_socket_real | length > 0
+                and (v.source | default('') | string) == _gnosupervisor_socket_real -%}
+          {%- set _ = out.append(v.target | default('') | string | regex_replace('(.)/+$', '\\1')) -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {{ out }}
+      ansible.builtin.assert:
+        that:
+          - _gnosupervisor_socket_real | length > 0
+          - _binds | length == 1
+          - _binds[0] == _want
+        fail_msg: >-
+          {{ _gnosupervisor_n.dir }} {{ _gnosupervisor_n.service }}: config.toml
+          signs through {{ _sig.signers[0] }} at {{ _addr }}, so the container
+          needs exactly one read-write bind of signer_socket_dir
+          ({{ _gnosupervisor_socket_real | default('', true) or 'not set' }}) on {{ _want }};
+          the merged config mounts it on {{ _binds }}. Fix the mount in
+          docker-compose.yml or signer_socket_dir.
+      when:
+        - _gnosupervisor_n.state == 'present'
+        - not ansible_check_mode
+        - _gnosupervisor_n.role == 'validator'
+        - not gnosupervisor_allow_unguarded | bool
+        - (_gnosupervisor_val_signer.stdout | from_json).signers | length == 1
+        - >-
+          ((_gnosupervisor_val_signer.stdout | from_json).addresses[(_gnosupervisor_val_signer.stdout | from_json).signers[0]]
+           | string) is match('unix', ignorecase=true)
 
     # --- state: absent ---------------------------------------------------------------
     - name: Note that the override may be removed

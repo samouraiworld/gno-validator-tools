@@ -188,14 +188,20 @@
     # keys), unless it is a deploy dir: no read-only mount may reach it.
     _gnosupervisor_real_socket_parents: >-
       {{ _socks | map('dirname') | reject('in', _real_dirs) | unique | list }}
+    _gnosupervisor_real_dirs: "{{ _real_dirs }}"
 
-- name: Refuse data dirs that are, hold or sit in one another once resolved
+# The check above on the resolved paths: two spellings (links, aliased
+# dirs) of one data dir, release cache or signer socket dir are one path.
+- name: Refuse paths that are, hold or sit in one another once resolved
   vars:
+    _paths: >-
+      {{ _gnosupervisor_real_data + _gnosupervisor_real_cache
+         + (_gnosupervisor_real_sockets | reject('equalto', '') | list) }}
     _overlaps: >-
       {%- set out = [] -%}
-      {%- for a in _gnosupervisor_real_data -%}
+      {%- for a in _paths -%}
       {%- set i = loop.index -%}
-      {%- for b in _gnosupervisor_real_data[i:] -%}
+      {%- for b in _paths[i:] -%}
       {%- if a == b or a.startswith(b ~ '/') or b.startswith(a ~ '/') -%}
       {%- set _ = out.append(a ~ ' / ' ~ b) -%}
       {%- endif -%}
@@ -208,9 +214,13 @@
         == 2 * (gnosupervisor_nodes | length) + (_gnosupervisor_socket_dirs | reject('equalto', '') | list | length)
            + (_gnosupervisor_dirs | length)
       - _overlaps | length == 0
+      # Two deploy dirs that are one dir would be one compose project.
+      - _gnosupervisor_real_dirs | unique | length == _gnosupervisor_real_dirs | length
     fail_msg: >-
-      Two nodes' data dirs are the same dir, or one holds the other, once
-      links are resolved: {{ _overlaps }}. Give each node its own data dir.
+      Once links are resolved, a data dir, release cache or signer socket
+      dir is another, or holds it: {{ _overlaps }}; or two deploy dirs are
+      one dir ({{ _gnosupervisor_dirs }} resolve to {{ _gnosupervisor_real_dirs }}).
+      Give each node its own paths and each dir one spelling.
 
 - name: Set the supervisor image reference
   ansible.builtin.set_fact:

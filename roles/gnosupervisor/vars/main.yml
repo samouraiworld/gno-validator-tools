@@ -116,8 +116,9 @@ _gnosupervisor_read_py: |
 # non-zero on an inline table or a multi-line value it cannot read. Prints
 # "signer" or "none"; a file tomllib cannot parse exits non-zero.
 # With the argument "count" (the validator gate), prints instead
-# {"signers": [...]}: the ones of remote_signer and tmkms_listener whose
-# address is set to anything but empty or "none" (any case). That mode
+# {"signers": [...], "addresses": {signer: address}}: the ones of
+# remote_signer and tmkms_listener whose address is set to anything but
+# empty or "none" (any case), with that address. That mode
 # needs tomllib and exits non-zero without it (the line scan can miscount).
 _gnosupervisor_signer_py: |
   import base64, json, re, sys
@@ -139,15 +140,15 @@ _gnosupervisor_signer_py: |
       rs = values(c, "remote_signer", "server_address")
       tl = values(c, "tmkms_listener", "listen_addr")
       if count:
-          found = set()
+          found = {}
           for name, vs in (("remote_signer", rs), ("tmkms_listener", tl)):
               for v in vs:
                   v = str(v or "").strip()
                   if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
                       v = v[1:-1].strip()
                   if v and v.lower() != "none":
-                      found.add(name)
-          print(json.dumps({"signers": sorted(found)}))
+                      found.setdefault(name, v)
+          print(json.dumps({"signers": sorted(found), "addresses": found}))
           sys.exit(0)
       print("signer" if any(str(v or "").strip() for v in rs + tl) else "none")
       sys.exit(0)
