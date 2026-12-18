@@ -26,6 +26,8 @@
 {# The role applies the nodes in inventory order. #}
 {% set run_order = ns.nodes | map(attribute='service') | list %}
 {% set many = nodes | length > 1 %}
+{# The inventory file this host was read from (no path: it differs per workstation). #}
+{% set _inv = (inventory_file | default('', true) | basename) or '<inventory>' %}
 # gnoland nodes in {{ d }}
 
 This file is rendered by Ansible (roles/gnosupervisor in gno-validator-tools)
@@ -140,7 +142,8 @@ and `docker compose up -d --no-deps <service>`.
 
 A rolling patch is a release the gno team adds to the ledger without a halt
 (no consensus change). The supervisor takes it at its next start, once the
-ledger here records it. On the Ansible workstation:
+ledger here records it. On the Ansible workstation, in a checkout of
+gno-validator-tools:
 
 1. In the host's inventory, set `gnosupervisor_ledger_gno_commit` to the gno
    commit whose `{{ gnosupervisor_ledger_path }}` records the patch, and
@@ -149,13 +152,13 @@ ledger here records it. On the Ansible workstation:
    of `docker-compose.override.yml`, and this README.
 
    ```bash
-   ansible-playbook -i <inventory> install-gnosupervisor.yml --limit {{ inventory_hostname }} --check --diff
+   ansible-playbook -i {{ _inv }} install-gnosupervisor.yml --limit {{ inventory_hostname }} --check --diff
    ```
 
 3. Real run, at a calm moment, outside a halt window:
 
    ```bash
-   ansible-playbook -i <inventory> install-gnosupervisor.yml --limit {{ inventory_hostname }}
+   ansible-playbook -i {{ _inv }} install-gnosupervisor.yml --limit {{ inventory_hostname }}
    ```
 
 The run recreates each container (its ledger label changed), one node after
