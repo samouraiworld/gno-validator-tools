@@ -74,8 +74,10 @@
           - "image `ghcr.io/samouraiworld/gno-node-supervisor@sha256:4ae0ca31"
           - "--limit localhost --check --diff"
           - "Go on with the next node at `switch-started`"
-          - "The plain containers of this dir (the signer included) may stay stopped too."
+          - "containers of this dir (the signer included) may stay stopped too."
           - "Then check that the validator signs again"
+          - "docker compose up -d --no-recreate --no-deps validator"
+          - "count two outages for the validator"
           - "`halt-state-unknown`"
         not_want:
           - "snapshotter"

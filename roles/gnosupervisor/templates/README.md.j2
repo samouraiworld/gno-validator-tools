@@ -193,10 +193,15 @@ gnoland.
 `gnosupervisor_recreate` is off on this host: the run recreates nothing.
 Recreate each node by hand, one at a time, in this order:
 `docker compose up -d --no-deps <service>`.
-{% endif %} Each recreate is a gnoland restart: the node is down while it loads its
+{% endif %}
+Each recreate is a gnoland restart: the node is down while it loads its
 store, which takes minutes on a large chain.
 {% if validators | length > 0 %}
 The validator misses every block of that time.
+{% if others | length > 0 %}
+If its only peer is a node of this dir (a sentry), that node's recreate cuts
+it off too: count two outages for the validator.
+{% endif %}
 {% endif %}
 Check the new release in the alerts and the logs of each node (as in "What
 runs here").
@@ -216,14 +221,17 @@ during a switch or a restore. Full rules: roles/gnosupervisor/README.md, "Rollba
 
 ## After a reboot or a Docker restart
 
-Docker stops the containers with SIGTERM; the supervisor stops gnoland and
-exits 0, and `restart: on-failure` does not start a container that exited 0.
-The plain containers of this dir{{ ' (the signer included)' if validators | length > 0 else '' }} may stay stopped too. Look,
-then start every stopped service of the dir:
+Docker stops the containers with SIGTERM. A supervisor that then exits 0
+(v0.2.1 does) is not started again by `restart: on-failure`, and the plain
+containers of this dir{{ ' (the signer included)' if validators | length > 0 else '' }} may stay stopped too. After every reboot,
+look, then start by name each service that ran before it (the signer first,
+if it is stopped). Leave a node you stopped on purpose stopped.
 
 ```bash
 docker compose ps -a
-docker compose up -d
+{% for s in services %}
+docker compose up -d --no-recreate --no-deps {{ s }}
+{% endfor %}
 ```
 {% if validators | length > 0 %}
 
