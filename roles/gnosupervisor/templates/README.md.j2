@@ -61,7 +61,7 @@ One gnoland node under gnosupervisor.
 - Supervisor: {% if gnosupervisor_image | length > 0 %}image `{{ gnosupervisor_image }}`{% else %}image built on this host from gno-node-supervisor commit `{{ gnosupervisor_version }}`{% endif %}.
 - Upgrade ledger: `{{ gnosupervisor_ledger_url }}`
   (gno commit `{{ gnosupervisor_ledger_gno_commit }}`), sha256 `{{ gnosupervisor_ledger_sha256 }}`.
-  Copies in this dir, one per node: {% for s in services %}`gnosupervisor-upgrades-{{ s }}.json`{{ ', ' if not loop.last else '.' }}{% endfor %}
+  Copies in this dir, one per node: {% for s in services %}`gnosupervisor-upgrades-{{ s }}.json`{{ ', ' if not loop.last else '.' }}{% endfor %}{{ '' }}
 - The supervisor picks the gnoland release from the ledger and its state file,
   not from `.env`. `IMAGES=` in `.env` is only the image of the plain setup
   (after a rollback). To see what a node runs and what it waits for:
