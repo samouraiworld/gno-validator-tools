@@ -89,7 +89,7 @@ services:
     # GNOSUPERVISOR_WEBHOOK_URL, filled by hand on the host (mode 0600).
     env_file: [./gnosupervisor.env]
     volumes:
-      - ./gnosupervisor-upgrades.json:/etc/gnosupervisor/upgrades.json:ro
+      - {{ ('./gnosupervisor-upgrades-' ~ n.service ~ '.json:/etc/gnosupervisor/upgrades.json:ro') | to_json }}
       - {{ (n.cache_dir ~ ':/cache') | to_json }}
 {% if n.metrics_bind | length > 0 %}
     ports:

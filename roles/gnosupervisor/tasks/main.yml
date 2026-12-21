@@ -105,6 +105,8 @@
       - gnosupervisor_ready_timeout | int >= 30
       - gnosupervisor_pids_limit | string is match('^[1-9][0-9]*$')
       - gnosupervisor_pids_limit | int >= 512
+      - gnosupervisor_signer_network_peers is sequence and gnosupervisor_signer_network_peers is not string
+      - gnosupervisor_signer_network_peers | map('string') | reject('match', '^[a-z0-9][a-z0-9_.-]*$') | list | length == 0
       # Compose would interpolate '$'.
       - gnosupervisor_gnoland_args | map('string') | select('search', '[$]') | list | length == 0
       # Several supervised nodes may share a deploy dir (one service block
@@ -137,7 +139,8 @@
       {{ _gnosupervisor_data_dirs }}), each metrics_bind once), the ledger pin
       gnosupervisor_ledger_gno_commit (40 hex) and gnosupervisor_ledger_sha256
       (64 hex) for a ledger that records every halt the chain has crossed,
-      gnosupervisor_ready_timeout as 30 seconds or more, no '$' in
+      gnosupervisor_ready_timeout as 30 seconds or more, gnosupervisor_signer_network_peers
+      as a list of compose service names, no '$' in
       gnosupervisor_gnoland_args, absolute gnosupervisor_cache_root and
       gnosupervisor_state_dir, one version_check_user uid and gid per node
       ({{ _gnosupervisor_check_users }}; set it on one of two colliding nodes),

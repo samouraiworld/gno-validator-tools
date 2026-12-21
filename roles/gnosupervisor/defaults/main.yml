@@ -58,6 +58,15 @@ gnosupervisor_recreate: true
 # supported yet"). true lifts them all. Only for tests on a throwaway host.
 gnosupervisor_allow_unguarded: false
 
+# A validator whose config.toml names a tcp:// signer address that is not
+# loopback (0.0.0.0, a service name, an IP) listens or dials on its compose
+# networks: no other service of its dir may share one of them, except the
+# services named here (the signer itself, the telemetry collector). A
+# sentry on the validator's network would reach its signer. unix:// and
+# loopback addresses need no such check (a service sharing the validator's
+# network namespace is refused whatever the address).
+gnosupervisor_signer_network_peers: [tmkms, gnokms, otel-collector]
+
 # Task limit of each supervised container (supervisor, gnoland and the release
 # check, whose own limit is 64 threads of its uid). 512 or more: the
 # supervisor's README assumes 512. A test node peaked at 21 tasks; watch

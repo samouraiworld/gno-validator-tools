@@ -17,6 +17,56 @@
       autoheal_chain_id/autoheal_s3_bucket/autoheal_s3_prefix must be set
       (s3_bucket/s3_prefix must match the sentry's roles/snapshotter values).
 
+# roles/gnosupervisor admits a validator only where no snapshot or autoheal
+# unit exists on the host (no lock is shared yet with the supervisor). The
+# other way round: this role refuses a host where a container (running or
+# not) runs gnosupervisor as a validator. Read from Docker, not from an
+# inventory; only names leave the host (inspect holds env values).
+- name: Look for a validator supervised by gnosupervisor on this host
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_facts.python.executable | default(discovered_interpreter_python | default('/usr/bin/python3', true), true) }}"
+      - -I
+      - -c
+      - |
+        import json, os, shutil, subprocess, sys
+        if shutil.which("docker") is None:
+            sys.exit(0)
+        ps = subprocess.run(["docker", "ps", "--all", "--quiet", "--no-trunc"], capture_output=True, text=True)
+        if ps.returncode != 0:
+            sys.exit("docker ps: " + ps.stderr.strip())
+        ids = ps.stdout.split()
+        if not ids:
+            sys.exit(0)
+        r = subprocess.run(["docker", "inspect", "--type", "container", "--"] + ids, capture_output=True, text=True)
+        other = [l for l in r.stderr.splitlines() if l.strip() and "no such" not in l.lower()]
+        if r.returncode != 0 and other:
+            sys.exit("docker inspect: " + " ".join(other))
+        for c in json.loads(r.stdout or "[]"):
+            args = list(c.get("Args") or [])
+            args = args[:args.index("--")] if "--" in args else args
+            if os.path.basename(c.get("Path") or "") == "gnosupervisor" and (
+                    "--role=validator" in args
+                    or any(a == "--role" and b == "validator" for a, b in zip(args, args[1:]))):
+                labels = (c.get("Config") or {}).get("Labels") or {}
+                print(labels.get("com.docker.compose.project.working_dir", "?"),
+                      labels.get("com.docker.compose.service", "?"),
+                      (c.get("Name") or "?").lstrip("/"))
+  register: _autoheal_supervised_validators
+  changed_when: false
+  check_mode: false
+
+- name: Refuse a host where gnosupervisor supervises a validator
+  ansible.builtin.assert:
+    that:
+      - _autoheal_supervised_validators.stdout_lines | length == 0
+    fail_msg: >-
+      gnosupervisor supervises a validator on this host
+      ({{ _autoheal_supervised_validators.stdout_lines | join('; ') }}): the autoheal units would act
+      on it without a lock (roles/gnosupervisor/README.md "Not supported yet").
+      Roll the validator back first (gnosupervisor state: absent), or keep
+      autoheal off this host.
+
 - name: Ensure auto-heal dependencies are installed
   ansible.builtin.apt:
     name: [jq, zstd, curl, rclone]
@@ -26,14 +76,14 @@
 - name: Assert the deploy dir exists (the node must already be deployed)
   ansible.builtin.stat:
     path: "{{ autoheal_deploy_dir }}/gnoland-data"
-  register: _data_dir
+  register: _autoheal_data_dir
 
 - name: Fail if the node isn't deployed yet
   ansible.builtin.fail:
     msg: >-
       {{ autoheal_deploy_dir }}/gnoland-data not found. Deploy the
       {{ autoheal_node_type }} node first (see DEPLOYMENT_RUNBOOK.md).
-  when: not _data_dir.stat.exists
+  when: not _autoheal_data_dir.stat.exists
 
 - name: Create state dir
   ansible.builtin.file:
@@ -75,7 +125,7 @@
   loop:
     - gno-autoheal-check.service
     - gno-autoheal-check.timer
-  notify: reload systemd
+  notify: Reload systemd
 
 # Deliberately NOT started/enabled here — see the debug message.
 - name: Auto-heal staged
