@@ -263,7 +263,9 @@ secret. No handler and no compose file refers to it: a run where only the
 README changes recreates no container. The role refuses to run while a
 `<dir>/README.md` it did not write (no marker on its first line) sits in a dir
 with a supervised node; move that file aside first. When no node of the dir is
-left (`state: absent` on each), the role removes its README. Render test:
+left (`state: absent` on each), the role removes its README. A dir taken out
+of the inventory keeps its last README, and a failed run writes no README:
+both stay as they were until a run succeeds. Render test:
 `ansible-playbook roles/gnosupervisor/tests/readme-render.yml`.
 
 ## Variables

@@ -10,6 +10,8 @@
     gnosupervisor_node_defaults: "{{ _gnosupervisor_t_defaults.gnosupervisor_node_defaults }}"
     gnosupervisor_version: "{{ _gnosupervisor_t_defaults.gnosupervisor_version }}"
     gnosupervisor_ledger_path: "{{ _gnosupervisor_t_defaults.gnosupervisor_ledger_path }}"
+    gnosupervisor_ledger_url: "https://raw.githubusercontent.com/gnolang/gno/{{ _gnosupervisor_t_ledger_commit }}/{{ gnosupervisor_ledger_path }}"
+    gnosupervisor_recreate: "{{ _gnosupervisor_t_case.recreate | default(true) }}"
     gnosupervisor_override_marker: "{{ _gnosupervisor_t_vars.gnosupervisor_override_marker }}"
     gnosupervisor_nodes: "{{ _gnosupervisor_t_case.nodes }}"
     gnosupervisor_image: "{{ _gnosupervisor_t_case.image | default('') }}"

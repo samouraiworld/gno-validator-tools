@@ -28,6 +28,9 @@
           - "docker compose run --rm --no-deps snapshotter switch --data-dir=/gnoroot/gnoland-data"
           - "docker compose up -d --no-deps snapshotter"
           - "image built on this host from gno-node-supervisor commit"
+          - "Before the halt, stop the snapshot timer"
+          - "`halt-ready-manual`"
+          - "-i INVENTORY install-gnosupervisor.yml"
         not_want:
           - "`validator`"
           - "in this order"
@@ -70,12 +73,15 @@
           - "The validator misses every block of that time."
           - "image `ghcr.io/samouraiworld/gno-node-supervisor@sha256:4ae0ca31"
           - "--limit localhost --check --diff"
+          - "Go on with the next node at `switch-started`"
+          - "The plain containers of this dir (the signer included) may stay stopped too."
+          - "Then check that the validator signs again"
+          - "`halt-state-unknown`"
         not_want:
           - "snapshotter"
           - "/root/other"
-          - "secrets"
-          - "tmkms.toml"
           - "switches by itself"
+          - "recreates nothing"
       # A heal sentry that switches by itself, listed after the validator, and
       # a node rolled back (state: absent) in the same dir: the validator is
       # still last in the update order, the absent node is not mentioned.
@@ -103,9 +109,11 @@
           - "| `sentry` | sentry | `localhost-sentry` | `/srv/gno/sentry/gnoland-data` | switches by itself | on |"
           - "`sentry`: not prepare-only, it switches"
           - "### 1. `validator` (validator)"
-          - "the other in inventory order (validator, then sentry)"
+          - "`gnosupervisor_recreate` is off on this host: the run recreates nothing."
+        recreate: false
         not_want:
           - "sentry2"
+          - "Go on with the next node"
           - "### 2."
           - "external signer"
 
