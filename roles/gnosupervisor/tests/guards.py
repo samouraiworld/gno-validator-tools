@@ -163,6 +163,17 @@ SIGNERS = {
         ["otel-collector"], None, [{"dir": D, "service": "otel-collector"}, {"dir": D, "service": "validator"}]),
     "localhost is a name, not loopback": (
         "tcp://localhost:26659", {"validator": svc(["default"]), "sentry": svc(["default"])}, ["sentry"]),
+    "gnokms reached by its container_name, also on the sentry's network": (
+        "tcp://KMS:26659", {"validator": svc(["signer"]),
+                            "gnokms": dict(svc(["signer", "p2p"]), container_name="kms"),
+                            "sentry": svc(["p2p"])}, ["sentry"]),
+    "gnokms reached by a network alias": (
+        "tcp://signer-alias:26659", {"validator": svc(["signer"]),
+                                     "gnokms": {"image": "x", "networks": {"signer": {"aliases": ["signer-alias"]},
+                                                                           "p2p": None}},
+                                     "sentry": svc(["p2p"])}, ["sentry"]),
+    "validator network with a name of its own": (
+        "tcp://0.0.0.0:26659", {"validator": svc(["default"])}, ["validator"], {"default": {"name": "shared_net"}}),
     "127.0.0.300 is not an address": (
         "tcp://127.0.0.300:26659", {"validator": svc(["default"]), "sentry": svc(["default"])}, ["sentry"]),
 }
@@ -192,7 +203,7 @@ def signer_task(name, addr, services, refused, networks=None, nodes=None):
         networks = {k: {"name": "vst_" + k} for k in names}
     if nodes is not None:
         v["gnosupervisor_nodes"] = nodes
-    v["_gnosupervisor_merged"] = {"stdout": json.dumps({"services": services, "networks": networks})}
+    v["_gnosupervisor_merged"] = {"stdout": json.dumps({"name": "vst", "services": services, "networks": networks})}
     v["_gnosupervisor_val_signer"] = {"stdout": json.dumps(
         {"signers": ["tmkms_listener"], "addresses": {"tmkms_listener": addr}})}
     v.update(sig_vars)

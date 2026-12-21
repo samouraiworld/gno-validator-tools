@@ -426,8 +426,10 @@ and nothing stops a change made on the host after the run.
   address names a service (gnokms): no other service of the dir may share
   one of them, compared by Docker network name, directly or through another
   service's namespace, nor run with `network_mode: host`; the validator may
-  not use Docker's default bridge (`network_mode: bridge`) or an external
-  network. Exempt: the services named in `gnosupervisor_signer_network_peers`
+  not use Docker's default bridge (`network_mode: bridge`), an external
+  network or one with a name of its own (not `<project>_<key>`: another
+  project could join it). The signer service is found by its service name,
+  `container_name`, `hostname`, network aliases or fixed address. Exempt: the services named in `gnosupervisor_signer_network_peers`
   (default `tmkms`, `gnokms`, `otel-collector`), unless the inventory lists
   them as nodes of the dir. Services under a compose profile count. Use, in
   this order: a `unix://` socket; `127.0.0.1` with

@@ -1356,8 +1356,10 @@
     # service on the validator's networks, and on the signer service's when
     # the address names one (gnokms), compared by Docker network name; from
     # network_mode: host too (it reaches the containers' bridge addresses).
-    # Docker's default bridge and external networks are shared with other
-    # projects: refused for such an address. Only the services of
+    # Docker's default bridge, external networks and networks with a name
+    # of their own (not <project>_<key>) can be shared with other projects:
+    # refused for such an address. The signer service is found by its
+    # name, container_name, hostname, aliases or fixed address. Only the services of
     # gnosupervisor_signer_network_peers may reach the signer, never another
     # supervised node of the dir. Every profile counts (merged config read
     # with --profile '*').
@@ -1394,12 +1396,24 @@
         _reach: >-
           {%- set out = [] -%}
           {%- set ns = namespace(r=[], ext=[]) -%}
-          {%- set owners = [_me] + ([_host] if _host in _svcs and _host != _me else []) -%}
-          {%- for o in owners -%}
+          {%- set ow = namespace(l=[_me]) -%}
+          {%- for name, s in _svcs.items() if name != _me -%}
+          {%- set nm = namespace(l=[name, s.container_name | default(''), s.hostname | default('')]) -%}
+          {%- for k, n in (s.networks | default({}, true)).items() if n is mapping -%}
+          {%- set nm.l = nm.l + (n.aliases | default([], true) | list)
+                         + [n.ipv4_address | default(''), n.ipv6_address | default('')] -%}
+          {%- endfor -%}
+          {%- if _host in (nm.l | map('string') | map('lower') | reject('equalto', '') | list) -%}
+          {%- set ow.l = ow.l + [name] -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {%- for o in ow.l -%}
           {%- for k in (_svcs[o].networks | default({}, true)).keys() -%}
-          {%- set ns.r = ns.r + [(_nets[k] | default({}, true)).name | default(k, true)] -%}
-          {%- if (_nets[k] | default({}, true)).external | default(false) -%}
-          {%- set ns.ext = ns.ext + [k] -%}
+          {%- set nn = (_nets[k] | default({}, true)).name | default(k, true) -%}
+          {%- set ns.r = ns.r + [nn] -%}
+          {%- if (_nets[k] | default({}, true)).external | default(false)
+                or nn != (_cfg.name | default('') ~ '_' ~ k) -%}
+          {%- set ns.ext = ns.ext + [k ~ ' (' ~ nn ~ ')'] -%}
           {%- endif -%}
           {%- endfor -%}
           {%- endfor -%}
@@ -1408,7 +1422,7 @@
           {%- set _ = out.append(_me ~ ' (network_mode bridge: Docker\'s default bridge, shared by every container)') -%}
           {%- endif -%}
           {%- if not _loopback | bool and ns.ext | length > 0 -%}
-          {%- set _ = out.append(_me ~ ' (external network ' ~ ns.ext | unique | join(', ') ~ ', shared with other projects)') -%}
+          {%- set _ = out.append(_me ~ ' (external or named network ' ~ ns.ext | unique | join(', ') ~ ', other projects can join it)') -%}
           {%- endif -%}
           {%- for name, s in _svcs.items() if name != _me and name not in _exempt -%}
           {%- set t = namespace(n=name, mode='') -%}
