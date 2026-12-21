@@ -278,6 +278,26 @@
           Docker running with its seccomp profile and without userns-remap
           (docker info security options: {{ _sec }}).
 
+# --- Operator README (checks) -----------------------------------------------------
+# <dir>/README.md tells the operator how to update the dir's nodes (written at
+# the end of the run). The role only ever replaces or removes a README that
+# carries its marker: a dir with a supervised node and a README written by
+# hand fails the run here, before any change. A dir with no supervised node
+# left keeps such a README untouched.
+- name: Work out the dirs that get an operator README
+  ansible.builtin.set_fact:
+    _gnosupervisor_readme_dirs: >-
+      {%- set out = [] -%}
+      {%- for nd in gnosupervisor_nodes -%}
+      {%- if (nd.state | default(gnosupervisor_node_defaults.state | default('present'))) == 'present' -%}
+      {%- set _ = out.append(nd.dir | default('') | regex_replace('/+$', '')) -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {{ out | unique | list }}
+
+- name: Check the operator READMEs before any change
+  ansible.builtin.include_tasks: readme_check.yml
+
 - name: Create the role's state dir and the cache root
   ansible.builtin.file:
     path: "{{ item }}"
@@ -379,3 +399,26 @@
     loop_var: gnosupervisor_node
     index_var: _gnosupervisor_node_index
     label: "{{ gnosupervisor_node.dir | default('?') }} {{ gnosupervisor_node.service | default('?') }}"
+
+# --- Operator README ---------------------------------------------------------------
+# Written after every node is in line, from the inventory only. No handler and
+# no compose file refers to it: a new README never restarts a node.
+- name: Check the operator READMEs again
+  ansible.builtin.include_tasks: readme_check.yml
+
+- name: Write the operator README of each dir
+  ansible.builtin.template:
+    src: README.md.j2
+    dest: "{{ _gnosupervisor_readme_dir }}/README.md"
+    owner: root
+    group: root
+    mode: "0644"
+  loop: "{{ _gnosupervisor_readme_dirs }}"
+  loop_control:
+    loop_var: _gnosupervisor_readme_dir
+
+- name: Remove the operator README of a dir with no supervised node left
+  ansible.builtin.file:
+    path: "{{ item }}/README.md"
+    state: absent
+  loop: "{{ _gnosupervisor_readme_ours | difference(_gnosupervisor_readme_dirs) }}"

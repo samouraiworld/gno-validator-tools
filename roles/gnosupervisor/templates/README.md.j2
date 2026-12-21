@@ -1,0 +1,246 @@
+<!-- {{ gnosupervisor_override_marker }} -->
+{#
+  Operator README of one deploy dir: _gnosupervisor_readme_dir. Rendered from
+  the dir's entries in gnosupervisor_nodes, merged with the defaults as
+  node.yml merges them. Every value comes from the inventory: nothing is read
+  from the host, and no secret is written.
+#}
+{% set d = _gnosupervisor_readme_dir %}
+{% set ns = namespace(nodes=[]) %}
+{% for nd in gnosupervisor_nodes if (nd.dir | default('') | regex_replace('/+$', '')) == d %}
+{%   set n = gnosupervisor_node_defaults | combine(nd) | combine({
+       'data_dir': (nd.data_dir | default('', true) or (d ~ '/gnoland-data')) | regex_replace('/+$', ''),
+       'node_name': nd.node_name | default('', true) or (inventory_hostname ~ '-' ~ nd.service | default('')),
+       'signer_socket_dir': nd.signer_socket_dir | default('', true) | string | regex_replace('/+$', '')
+     }) %}
+{%   if n.state == 'present' %}
+{%     set ns.nodes = ns.nodes + [n] %}
+{%   endif %}
+{% endfor %}
+{# Sentry and snapshotter first, validator last: the order to update them in. #}
+{% set nodes = (ns.nodes | rejectattr('role', 'equalto', 'validator') | list)
+               + (ns.nodes | selectattr('role', 'equalto', 'validator') | list) %}
+{% set validators = nodes | selectattr('role', 'equalto', 'validator') | list %}
+{% set others = nodes | rejectattr('role', 'equalto', 'validator') | list %}
+{% set services = nodes | map(attribute='service') | list %}
+{# The role applies the nodes in inventory order. #}
+{% set run_order = ns.nodes | map(attribute='service') | list %}
+{% set many = nodes | length > 1 %}
+{# The inventory file this host was read from, relative to the playbook dir. #}
+{% set _inv = (inventory_file | default('', true) | relpath(playbook_dir) | quote) if inventory_file | default('', true) else 'INVENTORY' %}
+# gnoland nodes in {{ d }}
+
+This file is rendered by Ansible (roles/gnosupervisor in gno-validator-tools)
+for {{ inventory_hostname }}. Do not edit it here: change the inventory and run
+the playbook again. Run every `docker compose` command below in this dir:
+
+```bash
+cd {{ d }}
+```
+
+## What runs here
+
+{% if many %}
+{{ nodes | length }} gnoland nodes, each under its own gnosupervisor (one container per
+service). Update them one at a time, in this order: {{ services | join(', then ') }}.
+{% else %}
+One gnoland node under gnosupervisor.
+{% endif %}
+
+| Service | Role | Name in alerts | Data dir on the host | At a halt | Heal |
+| --- | --- | --- | --- | --- | --- |
+{% for n in nodes %}
+| `{{ n.service }}` | {{ n.role }} | `{{ n.node_name }}` | `{{ n.data_dir }}` | {{ 'stops, you switch (prepare-only)' if n.prepare_only | bool else 'switches by itself' }} | {{ 'on' if n.heal | bool else 'off' }} |
+{% endfor %}
+
+{% for n in validators if n.signer_socket_dir | length > 0 %}
+- `{{ n.service }}` signs through an external signer, over the unix socket in
+  `{{ n.signer_socket_dir }}`. The supervisor never touches the signer.
+{% endfor %}
+- In every container the data dir is `/gnoroot/gnoland-data`.
+- Supervisor: {% if gnosupervisor_image | length > 0 %}image `{{ gnosupervisor_image }}`{% else %}image built on this host from gno-node-supervisor commit `{{ gnosupervisor_version }}`{% endif %}.
+- Upgrade ledger: `{{ gnosupervisor_ledger_url }}`
+  (gno commit `{{ gnosupervisor_ledger_gno_commit }}`), sha256 `{{ gnosupervisor_ledger_sha256 }}`.
+  Copy in this dir: `gnosupervisor-upgrades.json`.
+- The supervisor picks the gnoland release from the ledger and its state file,
+  not from `.env`. `IMAGES=` in `.env` is only the image of the plain setup
+  (after a rollback). To see what a node runs and what it waits for:
+
+```bash
+{% for s in services %}
+docker compose logs {{ s }} | grep -E '"msg":"starting gnoland"|"alert"' | tail -n 5
+{% endfor %}
+```
+
+  `"starting gnoland"` names the release (`version`) at each start.
+
+- Alerts go to the webhook in `gnosupervisor.env` (`GNOSUPERVISOR_WEBHOOK_URL=`,
+  filled by hand, mode 0600), shared by every node of this dir.
+- Files written by the role, never edited by hand: `docker-compose.override.yml`,
+  `gnosupervisor-upgrades.json`, this `README.md`.
+
+## Update at a voted halt
+{% set pns = namespace(prepared=[], auto=[]) %}
+{% for n in nodes %}
+{%   if n.prepare_only | bool %}
+{%     set pns.prepared = pns.prepared + [n] %}
+{%   else %}
+{%     set pns.auto = pns.auto + [n] %}
+{%   endif %}
+{% endfor %}
+{% set prepared = pns.prepared %}
+{% set auto = pns.auto %}
+
+GovDAO votes a halt height and a minimum release. Before the halt, each
+supervisor fetches, verifies and caches the new release, then alerts
+`halt-ready`. Nothing to do before that alert; `halt-not-ready` means it keeps
+retrying.
+{% for n in nodes if n.role == 'snapshotter' %}
+Before the halt, stop the snapshot timer (`systemctl stop gno-snapshot.timer`)
+and start it again after the switch of `{{ n.service }}`: `snapshot.sh` would
+restart the stopped node every hour.
+{% endfor %}
+{% if auto | length > 0 %}
+
+{% for n in auto %}`{{ n.service }}`{{ ', ' if not loop.last }}{% endfor %}: not prepare-only, {{ 'it switches' if auto | length == 1 else 'they switch' }}
+at the halt by {{ 'itself' if auto | length == 1 else 'themselves' }} (alerts `switching`, `switch-started`, `switch-done`). Only
+watch the alerts.
+{% endif %}
+{% if prepared | length > 0 %}
+
+At the halt, each prepare-only supervisor stops its own node (alert
+`halt-ready-manual`) and exits with code 3; once Docker's capped restarts are
+spent (a few seconds), the container stays stopped. Switch {{ 'each node' if prepared | length > 1 else 'the node' }} by hand{{ ', one at a time, in this order' if prepared | length > 1 else '' }}.
+`status` and `switch` refuse to run while the supervisor runs (they take the
+data dir lock): run them only once `docker compose ps -a` shows `Exited (3)`.
+{% for n in prepared %}
+
+### {{ loop.index }}. `{{ n.service }}` ({{ n.role }})
+
+```bash
+docker compose logs {{ n.service }} | grep '"alert"' | tail -n 5   # halt-ready, then halt-ready-manual
+docker compose ps -a {{ n.service }}                               # Exited (3), not Restarting
+docker compose run --rm --no-deps {{ n.service }} status --data-dir=/gnoroot/gnoland-data
+docker compose run --rm --no-deps {{ n.service }} switch --data-dir=/gnoroot/gnoland-data
+docker compose up -d --no-deps {{ n.service }}                     # starts the new release
+docker compose logs -f {{ n.service }} | grep '"alert"'            # switching, then switch-started (Ctrl-C)
+```
+
+{% if n.role == 'validator' %}
+Then check that it signs again: the node first loads its store (minutes on a
+large chain), then connects to the signer. No `validator-down` or
+`validator-missing-signatures` alert may follow `switch-started`; check the
+signer's own logs and the missed blocks on your monitoring.
+{% else %}
+`status` shows the pending halt and the prepared release; `switch` approves
+it, and the next start runs it.{% if not loop.last %} Go on with the next node at `switch-started`: do not wait
+for `switch-done`, which needs 2/3 of the voting power switched, ours included.{% endif %}
+
+{% endif %}
+{% endfor %}
+
+The chain moves again only once 2/3 of the voting power has switched
+(`switch-done` on each node then): `switch-waiting` every 15 minutes until
+then is normal, not a reason to act.
+There is no way back across the halt: the old release refuses to start after
+it. A failed switch (`switch-failed`) or a crash loop (`crash-loop`) stops the
+supervisor: read the logs, then lift the stop with
+`docker compose run --rm --no-deps <service> resume --data-dir=/gnoroot/gnoland-data`
+and `docker compose up -d --no-deps <service>`.
+
+Other alerts at a halt:
+
+- `halt-state-unknown`: the node stopped at the halt height before the
+  supervisor confirmed it (a crash, a reboot). Check the chain's halt params
+  (`node:p:halt_height`, `node:p:halt_min_version`), then `switch` as above,
+  not `resume`.
+- `halt-pause`: the vote set no release (a pause). No switch; once the network
+  resumes, add `--continue-after-halt=<height>` to the node's `extra_args` in
+  the inventory and run the playbook.
+- `halt-not-ready` at the halt: the node stays stopped until its release is
+  verified. If it never is, roll back (below) and upgrade by hand.
+{% endif %}
+
+## Rolling patch (no halt)
+
+A rolling patch is a release the gno team adds to the ledger without a halt
+(no consensus change). The supervisor takes it at its next start, once the
+ledger here records it. On the Ansible workstation, in a checkout of
+gno-validator-tools:
+
+1. In the host's inventory, set `gnosupervisor_ledger_gno_commit` to the gno
+   commit whose `{{ gnosupervisor_ledger_path }}` records the patch, and
+   `gnosupervisor_ledger_sha256` to the sha256 of that file (set both together):
+   `curl -fsSL https://raw.githubusercontent.com/gnolang/gno/<commit>/{{ gnosupervisor_ledger_path }} | sha256sum`.
+2. Dry run, and read the diff: the ledger copy, the ledger label of each block
+   of `docker-compose.override.yml`, and this README.
+
+   ```bash
+   ansible-playbook -i {{ _inv }} install-gnosupervisor.yml --limit {{ inventory_hostname }} --check --diff
+   ```
+
+3. Real run, at a calm moment, outside a halt window:
+
+   ```bash
+   ansible-playbook -i {{ _inv }} install-gnosupervisor.yml --limit {{ inventory_hostname }}
+   ```
+
+{% if gnosupervisor_recreate | bool %}
+The run recreates each container (its ledger label changed), one node after
+the other in inventory order{{ (' (' ~ run_order | join(', then ') ~ ')') if many else '' }}, and waits for each supervisor to start
+gnoland.
+{% else %}
+`gnosupervisor_recreate` is off on this host: the run recreates nothing.
+Recreate each node by hand, one at a time, in this order:
+`docker compose up -d --no-deps <service>`.
+{% endif %}
+Each recreate is a gnoland restart: the node is down while it loads its
+store, which takes minutes on a large chain.
+{% if validators | length > 0 %}
+The validator misses every block of that time.
+{% if others | length > 0 %}
+If its only peer is a node of this dir (a sentry), that node's recreate cuts
+it off too: count two outages for the validator.
+{% endif %}
+{% endif %}
+Check the new release in the alerts and the logs of each node (as in "What
+runs here").
+
+## Rollback to the plain setup
+
+In the inventory, set `state: absent` on the node, then run the playbook
+again (dry run first, as above). The role removes the node's block of
+`docker-compose.override.yml` and recreates the container with the image in
+`.env` (`IMAGES=`), shared by every service of this dir the supervisor does
+not run. After a live switch, with a pending halt or after a stop at a halt,
+and without the supervisor's state file, the role refuses: set `IMAGES=` to
+the release the node must run (the `switch-done` alert, or `status` once the
+container is stopped with `docker compose stop <service>`, which stops the
+node), then set `plain_image_confirmed: true` on the node. It always refuses
+during a switch or a restore. Full rules: roles/gnosupervisor/README.md, "Rollback to the plain setup".
+
+## After a reboot or a Docker restart
+
+Docker stops the containers with SIGTERM. A supervisor that then exits 0
+(v0.2.1 does) is not started again by `restart: on-failure`, and the plain
+containers of this dir{{ ' (the signer included)' if validators | length > 0 else '' }} may stay stopped too. After every reboot,
+look, then start by name each service that ran before it (the signer first,
+if it is stopped). Leave a node you stopped on purpose stopped.
+
+```bash
+docker compose ps -a
+{% for s in services %}
+docker compose up -d --no-recreate --no-deps {{ s }}
+{% endfor %}
+```
+{% if validators | length > 0 %}
+
+Then check that the validator signs again, as after a switch.
+{% endif %}
+
+## Help
+
+- roles/gnosupervisor/README.md in gno-validator-tools: the role, "At a halt
+  (prepare-only)", "Rollback to the plain setup", "Limits".
+- gno-node-supervisor `README.md` ("Live halts", "State file and operator
+  commands") and `docs/heal.md`.

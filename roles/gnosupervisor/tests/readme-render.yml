@@ -1,0 +1,147 @@
+---
+# Render test of templates/README.md.j2, the operator README the role writes
+# in each deploy dir. Runs on the controller only, without Docker or root:
+#
+#   ansible-playbook roles/gnosupervisor/tests/readme-render.yml
+#
+# Each case renders the README of one dir from a gnosupervisor_nodes fixture,
+# twice (the second render must change nothing), then checks its content.
+
+- name: Render the operator README of each fixture
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    _gnosupervisor_t_role: "{{ playbook_dir }}/.."
+    _gnosupervisor_t_ledger_commit: "d0e6d593a9ffc2aa661355c71117d2f19f0cf3f9"
+    _gnosupervisor_t_ledger_sha256: "26d950ee9449e1b0dbf8943fd82f044fc0747dabeec860dc9a4c506dd020ef09"
+    _gnosupervisor_t_cases:
+      - name: single
+        dir: /root/gnoland1-snapshotter
+        nodes:
+          - { service: snapshotter, dir: /root/gnoland1-snapshotter/, role: snapshotter }
+        want:
+          - "# gnoland nodes in /root/gnoland1-snapshotter"
+          - "One gnoland node under gnosupervisor."
+          - "| `snapshotter` | snapshotter | `localhost-snapshotter` | `/root/gnoland1-snapshotter/gnoland-data` | stops, you switch (prepare-only) | off |"
+          - "docker compose run --rm --no-deps snapshotter switch --data-dir=/gnoroot/gnoland-data"
+          - "docker compose up -d --no-deps snapshotter"
+          - "image built on this host from gno-node-supervisor commit"
+          - "Before the halt, stop the snapshot timer"
+          - "`halt-ready-manual`"
+          - "-i INVENTORY install-gnosupervisor.yml"
+        not_want:
+          - "`validator`"
+          - "in this order"
+          - "in inventory order ("
+          - "external signer"
+          - "misses every block"
+      - name: sentry-validator
+        dir: /root/onyx
+        nodes:
+          - service: sentry
+            dir: /root/onyx
+            role: sentry
+            data_dir: /root/onyx/sentry/gnoland-data
+            prepare_only: true
+            heal: false
+            node_name: onyx-sentry
+          - service: validator
+            dir: /root/onyx
+            role: validator
+            allow_validator: true
+            data_dir: /root/onyx/validator/gnoland-data
+            signer_socket_dir: /root/onyx/tmkms/run/
+            prepare_only: true
+            heal: false
+            node_name: onyx-validator
+          - { service: snapshotter, dir: /root/other, role: snapshotter }
+        image: "ghcr.io/samouraiworld/gno-node-supervisor@sha256:4ae0ca313c1e70e50b411f42b4b21831c3b0989ad1754a1f1e6854616f3a3228"
+        want:
+          - "# gnoland nodes in /root/onyx"
+          - "Update them one at a time, in this order: sentry, then validator."
+          - "| `sentry` | sentry | `onyx-sentry` | `/root/onyx/sentry/gnoland-data` | stops, you switch (prepare-only) | off |"
+          - "| `validator` | validator | `onyx-validator` | `/root/onyx/validator/gnoland-data` | stops, you switch (prepare-only) | off |"
+          - "`/root/onyx/tmkms/run`. The supervisor never touches the signer."
+          - "### 1. `sentry` (sentry)"
+          - "### 2. `validator` (validator)"
+          - "docker compose run --rm --no-deps sentry status --data-dir=/gnoroot/gnoland-data"
+          - "docker compose run --rm --no-deps validator switch --data-dir=/gnoroot/gnoland-data"
+          - "`validator-missing-signatures` alert may follow `switch-started`"
+          - "the other in inventory order (sentry, then validator)"
+          - "The validator misses every block of that time."
+          - "image `ghcr.io/samouraiworld/gno-node-supervisor@sha256:4ae0ca31"
+          - "--limit localhost --check --diff"
+          - "Go on with the next node at `switch-started`"
+          - "containers of this dir (the signer included) may stay stopped too."
+          - "Then check that the validator signs again"
+          - "docker compose up -d --no-recreate --no-deps validator"
+          - "count two outages for the validator"
+          - "`halt-state-unknown`"
+        not_want:
+          - "snapshotter"
+          - "/root/other"
+          - "switches by itself"
+          - "recreates nothing"
+      # A heal sentry that switches by itself, listed after the validator, and
+      # a node rolled back (state: absent) in the same dir: the validator is
+      # still last in the update order, the absent node is not mentioned.
+      - name: auto-and-absent
+        dir: /srv/gno
+        nodes:
+          - service: validator
+            dir: /srv/gno
+            role: validator
+            allow_validator: true
+            data_dir: /srv/gno/validator/gnoland-data
+          - service: sentry
+            dir: /srv/gno
+            role: sentry
+            data_dir: /srv/gno/sentry/gnoland-data
+            prepare_only: false
+            heal: true
+          - service: sentry2
+            dir: /srv/gno
+            role: sentry
+            state: absent
+            data_dir: /srv/gno/sentry2/gnoland-data
+        want:
+          - "Update them one at a time, in this order: sentry, then validator."
+          - "| `sentry` | sentry | `localhost-sentry` | `/srv/gno/sentry/gnoland-data` | switches by itself | on |"
+          - "`sentry`: not prepare-only, it switches"
+          - "### 1. `validator` (validator)"
+          - "`gnosupervisor_recreate` is off on this host: the run recreates nothing."
+        recreate: false
+        not_want:
+          - "sentry2"
+          - "Go on with the next node"
+          - "### 2."
+          - "external signer"
+
+  tasks:
+    # Under names of their own: include_vars would win over the cases' vars.
+    - name: Load the role's defaults and vars
+      ansible.builtin.include_vars:
+        file: "{{ _gnosupervisor_t_role }}/{{ item.file }}"
+        name: "{{ item.name }}"
+      loop:
+        - { file: defaults/main.yml, name: _gnosupervisor_t_defaults }
+        - { file: vars/main.yml, name: _gnosupervisor_t_vars }
+
+    - name: Make a scratch dir
+      ansible.builtin.tempfile:
+        state: directory
+        suffix: -gnosupervisor-readme
+      register: _gnosupervisor_t_tmp
+
+    - name: Run each case
+      ansible.builtin.include_tasks: readme-render-case.yml
+      loop: "{{ _gnosupervisor_t_cases }}"
+      loop_control:
+        loop_var: _gnosupervisor_t_case
+
+    - name: Remove the scratch dir
+      ansible.builtin.file:
+        path: "{{ _gnosupervisor_t_tmp.path }}"
+        state: absent

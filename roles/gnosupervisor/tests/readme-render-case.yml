@@ -1,0 +1,51 @@
+---
+# One case of readme-render.yml: _gnosupervisor_t_case (name, dir, nodes, image, want, not_want).
+
+- name: Render the README twice ({{ _gnosupervisor_t_case.name }})
+  ansible.builtin.template:
+    src: "{{ _gnosupervisor_t_role }}/templates/README.md.j2"
+    dest: "{{ _gnosupervisor_t_tmp.path }}/{{ _gnosupervisor_t_case.name }}.md"
+    mode: "0644"
+  vars:
+    gnosupervisor_node_defaults: "{{ _gnosupervisor_t_defaults.gnosupervisor_node_defaults }}"
+    gnosupervisor_version: "{{ _gnosupervisor_t_defaults.gnosupervisor_version }}"
+    gnosupervisor_ledger_path: "{{ _gnosupervisor_t_defaults.gnosupervisor_ledger_path }}"
+    gnosupervisor_ledger_url: "https://raw.githubusercontent.com/gnolang/gno/{{ _gnosupervisor_t_ledger_commit }}/{{ gnosupervisor_ledger_path }}"
+    gnosupervisor_recreate: "{{ _gnosupervisor_t_case.recreate | default(true) }}"
+    gnosupervisor_override_marker: "{{ _gnosupervisor_t_vars.gnosupervisor_override_marker }}"
+    gnosupervisor_nodes: "{{ _gnosupervisor_t_case.nodes }}"
+    gnosupervisor_image: "{{ _gnosupervisor_t_case.image | default('') }}"
+    gnosupervisor_ledger_gno_commit: "{{ _gnosupervisor_t_ledger_commit }}"
+    gnosupervisor_ledger_sha256: "{{ _gnosupervisor_t_ledger_sha256 }}"
+    _gnosupervisor_readme_dir: "{{ _gnosupervisor_t_case.dir }}"
+  loop: [first, second]
+  register: _gnosupervisor_t_render
+
+- name: Read the rendered README ({{ _gnosupervisor_t_case.name }})
+  ansible.builtin.slurp:
+    src: "{{ _gnosupervisor_t_tmp.path }}/{{ _gnosupervisor_t_case.name }}.md"
+  register: _gnosupervisor_t_readme
+
+- name: Check the README ({{ _gnosupervisor_t_case.name }})
+  vars:
+    _gnosupervisor_t_text: "{{ _gnosupervisor_t_readme.content | b64decode }}"
+    _gnosupervisor_t_missing: "{{ _gnosupervisor_t_case.want | reject('in', _gnosupervisor_t_text) | list }}"
+    _gnosupervisor_t_unwanted: "{{ _gnosupervisor_t_case.not_want | select('in', _gnosupervisor_t_text) | list }}"
+  ansible.builtin.assert:
+    that:
+      - _gnosupervisor_t_render.results[0] is changed
+      - _gnosupervisor_t_render.results[1] is not changed
+      - (_gnosupervisor_t_text.split('\n') | first) == '<!-- ' ~ _gnosupervisor_t_vars.gnosupervisor_override_marker ~ ' -->'
+      - _gnosupervisor_t_missing | length == 0
+      - _gnosupervisor_t_unwanted | length == 0
+      # No Jinja left, no line with only spaces, one trailing newline.
+      - _gnosupervisor_t_text is not search('\\x7b[\\x7b%#]')
+      - _gnosupervisor_t_text is not search('\n[ \t]+\n')
+      - _gnosupervisor_t_text is not search('\n\n\n')
+      - _gnosupervisor_t_text is match('(?s).*[^\n]\n$')
+      - _gnosupervisor_t_ledger_commit in _gnosupervisor_t_text and _gnosupervisor_t_ledger_sha256 in _gnosupervisor_t_text
+    fail_msg: >-
+      {{ _gnosupervisor_t_case.name }}: missing {{ _gnosupervisor_t_missing }}, unwanted {{ _gnosupervisor_t_unwanted }},
+      changes {{ _gnosupervisor_t_render.results | map(attribute='changed') | list }}.
+      Rendered: {{ _gnosupervisor_t_tmp.path }}/{{ _gnosupervisor_t_case.name }}.md
+    quiet: true

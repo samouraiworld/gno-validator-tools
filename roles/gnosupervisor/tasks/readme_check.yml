@@ -1,0 +1,52 @@
+---
+# Reads <dir>/README.md of every dir of gnosupervisor_nodes (never through a
+# link) and refuses one this role did not write in a dir with a supervised
+# node. Sets _gnosupervisor_readme_ours: the dirs whose README carries the
+# role's marker. Included at the start of the run, before any change, and
+# again just before the README is written or removed.
+
+- name: Look for an operator README in each dir
+  ansible.builtin.stat:
+    path: "{{ item }}/README.md"
+    get_checksum: false
+  loop: "{{ _gnosupervisor_dirs | select('match', '^/') | list }}"
+  register: _gnosupervisor_readme_stat
+
+- name: Read the existing operator READMEs
+  ansible.builtin.slurp:
+    src: "{{ item.stat.path }}"
+  loop: "{{ _gnosupervisor_readme_stat.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: item.stat.isreg | default(false)
+  register: _gnosupervisor_readme_old
+  # A file swapped for a link after the stat would be read here: keep its
+  # content out of the logs.
+  no_log: true
+
+- name: Work out the READMEs this role wrote
+  ansible.builtin.set_fact:
+    # Dirs whose README.md is a regular file that carries the role's marker
+    # on its first line.
+    _gnosupervisor_readme_ours: >-
+      {%- set out = [] -%}
+      {%- for r in _gnosupervisor_readme_old.results if r.content is defined -%}
+      {%- if ((r.content | b64decode).split('\n') | first) == '<!-- ' ~ gnosupervisor_override_marker ~ ' -->' -%}
+      {%- set _ = out.append(r.item.item) -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {{ out }}
+
+- name: Refuse an operator README this role did not write
+  ansible.builtin.assert:
+    that:
+      - not item.stat.exists or item.item in _gnosupervisor_readme_ours
+    fail_msg: >-
+      {{ item.item }}/README.md exists and was not written by roles/gnosupervisor
+      (not a regular file, or no marker on its first line). The role writes the
+      operator README there: move that file aside by hand first.
+    quiet: true
+  loop: "{{ _gnosupervisor_readme_stat.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: item.item in _gnosupervisor_readme_dirs

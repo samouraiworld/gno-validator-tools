@@ -253,6 +253,21 @@ timer heals.
 With `gnosupervisor_recreate: false`, the role only stages the files, leaves the
 autoheal units as they are, and refuses `heal: true` and `state: absent`.
 
+## Operator README
+
+Each dir with a supervised node gets `<dir>/README.md` (root, mode 0644),
+written at the end of every run from the dir's `gnosupervisor_nodes` entries:
+what runs there, the commands at a voted halt in update order (validator
+last), a rolling patch (ledger pin bump), rollback, after a reboot. It holds no
+secret. No handler and no compose file refers to it: a run where only the
+README changes recreates no container. The role refuses to run while a
+`<dir>/README.md` it did not write (no marker on its first line) sits in a dir
+with a supervised node; move that file aside first. When no node of the dir is
+left (`state: absent` on each), the role removes its README. A dir taken out
+of the inventory keeps its last README, and a failed run writes no README:
+both stay as they were until a run succeeds. Render test:
+`ansible-playbook roles/gnosupervisor/tests/readme-render.yml`.
+
 ## Variables
 
 The full list, with comments, is in `defaults/main.yml`. Set them per host
