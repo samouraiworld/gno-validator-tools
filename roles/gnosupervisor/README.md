@@ -436,9 +436,14 @@ and nothing stops a change made on the host after the run.
   the signer in the validator's network namespace; or a compose network of
   the validator and its signer only, with the sentry on another network.
   `compose/validator-alone/` with a remote tmkms (`TMKMS.md`) passes as it is
-  (no sentry in the dir). Outside compose the role sees nothing: publish a
-  tcp signer port to the signer host only (`ufw_tmkms_signer_ip`); another
-  container of the host can reach a port published on all addresses.
+  (no sentry in the dir). A namespace chain longer than 8 services is
+  refused. While the inventory lists another node on the host (any dir, any
+  role, `state: present`), the validator may neither publish the signer port
+  outside `127.0.0.1` nor run with `network_mode: host`: every container of
+  the host reaches those. Containers the inventory does not list stay
+  unseen: a sentry with `network_mode: host` also reaches the container IPs
+  of the validator's networks. Outside compose the role sees nothing: limit
+  a published signer port to the signer host (`ufw_tmkms_signer_ip`).
 - The snapshot and autoheal units are refused host-wide, at every node's run,
   while a validator is supervised on the host (listed with `state: present`,
   or a container that runs the supervisor as a validator, as Docker says):

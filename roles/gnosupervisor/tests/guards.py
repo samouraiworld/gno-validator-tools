@@ -59,6 +59,7 @@ BASE = {
     "_gnosupervisor_real_cache": ["/var/cache/gnosupervisor/abc-sentry", "/var/cache/gnosupervisor/abc-validator"],
     "gnosupervisor_nodes": [{"dir": D, "service": "sentry"}, {"dir": D, "service": "validator"}],
     "gnosupervisor_signer_network_peers": ["tmkms", "gnokms", "otel-collector"],
+    "gnosupervisor_node_defaults": {"state": "present"},
 }
 
 # (type, source as compose prints it, target, read_only, real path of the source)
@@ -113,6 +114,17 @@ def svc(nets=None, mode=None):
         out["network_mode"] = mode
     return out
 
+
+def pub(target, host_ip=""):
+    return dict(svc(["signer"]), ports=[{"mode": "ingress", "host_ip": host_ip, "target": target,
+                                         "published": str(target), "protocol": "tcp"}])
+
+
+ALONE = [{"dir": D, "service": "validator"}]
+OTHER_DIR = [{"dir": "/srv/other", "service": "sentry"}, {"dir": D, "service": "validator"}]
+CHAIN = {"validator": svc(["default"]), "c1": svc(mode="service:validator"),
+         "sentry": svc(mode="service:c9")}
+CHAIN.update({"c%d" % i: svc(mode="service:c%d" % (i - 1)) for i in range(2, 10)})
 
 # name: (address in config.toml, merged services, services refused)
 SIGNERS = {
@@ -174,6 +186,23 @@ SIGNERS = {
                                      "sentry": svc(["p2p"])}, ["sentry"]),
     "validator network with a name of its own": (
         "tcp://0.0.0.0:26659", {"validator": svc(["default"])}, ["validator"], {"default": {"name": "shared_net"}}),
+    "signer port published, a sentry in the dir's inventory": (
+        "tcp://0.0.0.0:26659", {"validator": pub(26659), "tmkms": svc(["signer"])}, ["validator"]),
+    "signer port published, a sentry in another dir of the host": (
+        "tcp://0.0.0.0:26659", {"validator": pub(26659)}, ["validator"], None, OTHER_DIR),
+    "signer port published on 127.0.0.1": (
+        "tcp://0.0.0.0:26659", {"validator": pub(26659, "127.0.0.1")}, [], None, OTHER_DIR),
+    "signer port published, validator alone on the host": (
+        "tcp://0.0.0.0:26659", {"validator": pub(26659)}, [], None, ALONE),
+    "signer port published, the other node absent": (
+        "tcp://0.0.0.0:26659", {"validator": pub(26659)}, [], None,
+        [{"dir": "/srv/other", "service": "sentry", "state": "absent"}, {"dir": D, "service": "validator"}]),
+    "p2p port published, not the signer's": (
+        "tcp://0.0.0.0:26659", {"validator": pub(26656)}, [], None, OTHER_DIR),
+    "validator on the host's network, a sentry in another dir": (
+        "tcp://0.0.0.0:26659", {"validator": svc(mode="host")}, ["validator"], None, OTHER_DIR),
+    "a namespace chain longer than the hops followed": (
+        "tcp://127.0.0.1:26659", CHAIN, ["c%d" % i for i in range(1, 10)] + ["sentry"]),
     "127.0.0.300 is not an address": (
         "tcp://127.0.0.300:26659", {"validator": svc(["default"]), "sentry": svc(["default"])}, ["sentry"]),
 }

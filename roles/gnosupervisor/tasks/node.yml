@@ -1375,6 +1375,22 @@
           {{ _addr | regex_replace('^[A-Za-z][A-Za-z0-9+.-]*://', '')
              | regex_replace('^(\[[^\]]*\]|[^:/]*).*$', '\1')
              | regex_replace('^\[(.*)\]$', '\1') | lower }}
+        _port: >-
+          {{ _addr | regex_replace('^.*:([0-9]+)/*$', '\1') }}
+        # The other nodes the inventory puts on this host: they reach a port
+        # the validator publishes, and every port of a validator on the host's
+        # network.
+        _peers_on_host: >-
+          {%- set out = [] -%}
+          {%- for nd in gnosupervisor_nodes -%}
+          {%- set c = gnosupervisor_node_defaults | default({}, true) | combine(nd) -%}
+          {%- if (c.state | default('present')) == 'present'
+                and not ((c.dir | default('') | string | regex_replace('/+$', '')) == _gnosupervisor_n.dir
+                         and c.service | default('') | string == _me) -%}
+          {%- set _ = out.append(c.dir | default('') ~ ' ' ~ c.service | default('')) -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {{ out }}
         _loopback: >-
           {{ _host is match('^127(\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){3}$') or _host == '::1' }}
         _exempt: >-
@@ -1424,6 +1440,19 @@
           {%- if not _loopback | bool and ns.ext | length > 0 -%}
           {%- set _ = out.append(_me ~ ' (external or named network ' ~ ns.ext | unique | join(', ') ~ ', other projects can join it)') -%}
           {%- endif -%}
+          {%- if not _loopback | bool and _peers_on_host | length > 0 -%}
+          {%- if my_mode == 'host' -%}
+          {%- set _ = out.append(_me ~ ' (network_mode host, with other nodes on this host: '
+                                 ~ _peers_on_host | join(', ') ~ ')') -%}
+          {%- endif -%}
+          {%- for p in _svcs[_me].ports | default([], true)
+                if p is mapping and (p.target | string) == _port
+                and (p.host_ip | default('', true) | string) is not match('^(127\\.|::1$|\\[::1\\]$)') -%}
+          {%- set _ = out.append(_me ~ ' (port ' ~ _port ~ ' published on '
+                                 ~ (p.host_ip | default('0.0.0.0', true)) ~ ', with other nodes on this host: '
+                                 ~ _peers_on_host | join(', ') ~ ')') -%}
+          {%- endfor -%}
+          {%- endif -%}
           {%- for name, s in _svcs.items() if name != _me and name not in _exempt -%}
           {%- set t = namespace(n=name, mode='') -%}
           {%- for _ in range(8) -%}
@@ -1434,6 +1463,8 @@
           {%- set t.mode = m -%}
           {%- endif -%}
           {%- endfor -%}
+          {#- A chain longer than the hops followed stays unresolved: refused. -#}
+          {%- set t.mode = _svcs[t.n].network_mode | default('', true) | string -%}
           {%- set tn = namespace(r=[]) -%}
           {%- for k in (_svcs[t.n].networks | default({}, true)).keys() -%}
           {%- set tn.r = tn.r + [(_nets[k] | default({}, true)).name | default(k, true)] -%}
@@ -1464,6 +1495,8 @@
           the validator and its signer on a compose network of their own that
           the sentry is not on (other services allowed there, never a supervised
           node of the dir: {{ _exempt | join(', ') }}, from gnosupervisor_signer_network_peers).
+          With other nodes on this host, never publish the signer port outside
+          127.0.0.1 and never run the validator with network_mode host.
       when:
         - _gnosupervisor_n.state == 'present'
         - not ansible_check_mode
