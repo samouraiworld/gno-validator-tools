@@ -29,8 +29,12 @@
       - -I
       - -c
       - |
-        import json, os, shutil, subprocess, sys
+        import json, os, re, shutil, subprocess, sys
         if shutil.which("docker") is None:
+            # No CLI: fine only if no Docker daemon socket is there either.
+            for sock in ("/run/docker.sock", "/var/run/docker.sock"):
+                if os.path.exists(sock):
+                    sys.exit(sock + " exists but the docker CLI is not in PATH: cannot check the containers")
             sys.exit(0)
         ps = subprocess.run(["docker", "ps", "--all", "--quiet", "--no-trunc"], capture_output=True, text=True)
         if ps.returncode != 0:
@@ -45,9 +49,14 @@
         for c in json.loads(r.stdout or "[]"):
             args = list(c.get("Args") or [])
             args = args[:args.index("--")] if "--" in args else args
-            if os.path.basename(c.get("Path") or "") == "gnosupervisor" and (
-                    "--role=validator" in args
-                    or any(a == "--role" and b == "validator" for a, b in zip(args, args[1:]))):
+            role = ""
+            for i, a in enumerate(args):
+                m = re.match(r"--?role(?:=(.*))?$", a, re.I)
+                if m:
+                    role = m.group(1) if m.group(1) is not None else (args[i + 1] if i + 1 < len(args) else "")
+                    if role.strip().lower() == "validator":
+                        break
+            if os.path.basename(c.get("Path") or "") == "gnosupervisor" and role.strip().lower() == "validator":
                 labels = (c.get("Config") or {}).get("Labels") or {}
                 print(labels.get("com.docker.compose.project.working_dir", "?"),
                       labels.get("com.docker.compose.service", "?"),

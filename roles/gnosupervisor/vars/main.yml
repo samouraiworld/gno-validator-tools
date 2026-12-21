@@ -185,7 +185,7 @@ _gnosupervisor_signer_py: |
 # the list and the inspect is skipped; any other error exits non-zero (fail
 # closed).
 _gnosupervisor_live_py: |
-  import json, os, subprocess, sys
+  import json, os, re, subprocess, sys
   ps = subprocess.run(["docker", "ps", "--all", "--quiet", "--no-trunc"], capture_output=True, text=True)
   if ps.returncode != 0:
       sys.exit("docker ps: " + ps.stderr.strip())
@@ -206,8 +206,13 @@ _gnosupervisor_live_py: |
       if "--" in args:
           args = args[:args.index("--")]
       runs_supervisor = os.path.basename(c.get("Path") or "") == "gnosupervisor"
-      as_validator = "--role=validator" in args or any(
-          a == "--role" and b == "validator" for a, b in zip(args, args[1:]))
+      # Go flags: -role or --role, "=value" or the next argument.
+      as_validator = False
+      for i, a in enumerate(args):
+          m = re.match(r"--?role(?:=(.*))?$", a, re.I)
+          if m:
+              v = m.group(1) if m.group(1) is not None else (args[i + 1] if i + 1 < len(args) else "")
+              as_validator = as_validator or v.strip().lower() == "validator"
       if runs_supervisor and as_validator:
           out["validators"].append(" ".join([
               labels.get("com.docker.compose.project.working_dir", "?"),

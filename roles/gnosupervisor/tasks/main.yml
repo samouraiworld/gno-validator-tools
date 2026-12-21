@@ -52,10 +52,16 @@
       {%- set _ = out.append(nd.signer_socket_dir | default('', true) | string | regex_replace('/+$', '')) -%}
       {%- endfor -%}
       {{ out }}
+    # role and state as node.yml merges them (a default may set either).
     _gnosupervisor_validator_present: >-
-      {{ gnosupervisor_nodes | selectattr('role', 'defined') | selectattr('role', 'equalto', 'validator')
-         | map(attribute='state', default=gnosupervisor_node_defaults.state | default('present'))
-         | select('equalto', 'present') | list | length > 0 }}
+      {%- set ns = namespace(v=false) -%}
+      {%- for nd in gnosupervisor_nodes -%}
+      {%- set m = gnosupervisor_node_defaults | default({}, true) | combine(nd) -%}
+      {%- if m.role | default('') == 'validator' and m.state | default('present') == 'present' -%}
+      {%- set ns.v = true -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {{ ns.v }}
 
 # No path of a node may be, hold or sit in another: every data dir, release
 # cache and signer socket dir of the host, compared as written (the real

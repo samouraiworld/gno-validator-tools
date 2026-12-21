@@ -1190,7 +1190,8 @@
     # output; no_log all the same (.env values).
     - name: Read the merged compose config
       ansible.builtin.command:
-        argv: [docker, compose, config, --no-env-resolution, --format, json]
+        # Every profile: a service started with --profile counts too.
+        argv: [docker, compose, --profile, "*", config, --no-env-resolution, --format, json]
         chdir: "{{ _gnosupervisor_n.dir }}"
       register: _gnosupervisor_merged
       changed_when: false
@@ -1235,25 +1236,24 @@
         # read-write. Read-write: the data dir and the release cache only,
         # and a validator's signer socket dir (its real path, checked before
         # any change) when set; read-only: files under the node's dir only,
-        # never in, nor around, another node's data dir, a signer socket dir
-        # or the dir that holds it (the signer's own, unless a deploy dir).
+        # never in, nor around, a data dir, a release cache (this node's too:
+        # gnoland writes them, and could leave a link there that Docker follows
+        # at the next start), a signer socket dir or the dir that holds it
+        # (the signer's own, unless a deploy dir).
         _off_limits: >-
-          {%- set out = [] -%}
-          {%- for p in _gnosupervisor_real_data -%}
-          {%- if loop.index0 != _gnosupervisor_node_index | int -%}
-          {%- set _ = out.append(p) -%}
-          {%- endif -%}
-          {%- endfor -%}
-          {{ out + (_gnosupervisor_real_sockets | reject('equalto', '') | list) + _gnosupervisor_real_socket_parents }}
+          {{ _gnosupervisor_real_data + _gnosupervisor_real_cache
+             + (_gnosupervisor_real_sockets | reject('equalto', '') | list) + _gnosupervisor_real_socket_parents }}
         # Container paths no other mount may be, sit in or hold: what the
         # supervisor and gnoland read or write (data dir, cache, ledger), the
-        # image's binaries and libraries, and what the kernel provides. The
-        # role's own mounts (data dir, cache, ledger, signer socket dir) and
-        # genesis.json in the data dir are the only exceptions.
+        # image's binaries and libraries, name resolution, and what the kernel
+        # provides. The role's own mounts (data dir, cache, ledger) and
+        # genesis.json in the data dir are the only exceptions; the signer
+        # socket dir is not one (its target is pinned below).
         _data_tgt: /gnoroot/gnoland-data
         _protected: >-
           {{ [_data_tgt, '/cache', '/etc/gnosupervisor', '/usr', '/bin', '/sbin', '/lib', '/lib32',
-              '/lib64', '/libx32', '/etc/ssl', '/etc/passwd', '/etc/group', '/proc', '/sys', '/dev', '/tmp'] }}
+              '/lib64', '/libx32', '/etc/ssl', '/etc/passwd', '/etc/group', '/etc/hosts', '/etc/resolv.conf',
+              '/etc/nsswitch.conf', '/etc/ld.so.preload', '/proc', '/sys', '/dev', '/tmp'] }}
         _bad_vols: >-
           {%- set bad = [] -%}
           {%- set real = _gnosupervisor_real.stdout_lines -%}
@@ -1262,6 +1262,11 @@
           {%- set rw_ok = [_gnosupervisor_n.data_dir, _gnosupervisor_n.cache_dir, real[1], real[2]]
                           + ([_gnosupervisor_socket_real] if _gnosupervisor_socket_real | length > 0 else []) -%}
           {%- set ledger_src = [_gnosupervisor_ledger, real[0] ~ '/' ~ (_gnosupervisor_ledger | basename)] -%}
+          {%- set ro_count = _svc.volumes | default([]) | selectattr('type', 'defined') | selectattr('type', 'equalto', 'bind')
+                             | selectattr('read_only', 'defined') | selectattr('read_only') | list | length -%}
+          {%- if ro_real | length != ro_count -%}
+          {%- set _ = bad.append('read-only mount sources (' ~ ro_count ~ ') do not resolve one by one (' ~ ro_real | length ~ ' paths)') -%}
+          {%- endif -%}
           {%- for v in _svc.volumes | default([]) -%}
           {%- set src = v.source | default('') | string -%}
           {%- set tgt = v.target | default('') | string | regex_replace('(.)/+$', '\\1') -%}
@@ -1278,7 +1283,6 @@
           {%- endif -%}
           {%- set own = (not ro and src in [_gnosupervisor_n.data_dir, real[1]] and tgt == _data_tgt)
                         or (not ro and src in [_gnosupervisor_n.cache_dir, real[2]] and tgt == '/cache')
-                        or (not ro and _gnosupervisor_socket_real | length > 0 and src == _gnosupervisor_socket_real)
                         or (ro and src in ledger_src and tgt == '/etc/gnosupervisor/upgrades.json')
                         or (ro and tgt == _data_tgt ~ '/genesis.json') -%}
           {%- if not own -%}
@@ -1289,6 +1293,7 @@
           {%- endfor -%}
           {%- endif -%}
           {%- if v.type | default('') != 'bind' or '/..' in src
+                or (src ~ tgt) is search('[\\x00-\\x1f\\x7f]')
                 or tgt is not match('^(/(?!\\.\\.?(/|$))[^/]+)+$') or r.tgt_hit
                 or (not ro and src not in rw_ok)
                 or (ro and not r.src.startswith(real[0] ~ '/'))
@@ -1297,8 +1302,15 @@
           {%- endif -%}
           {%- endfor -%}
           {{ bad }}
+        # Keys that widen the container or mount around the volumes check:
+        # use_api_socket hands it the Docker API, post_start and pre_stop run
+        # commands with their own user and privileges, configs and secrets
+        # mount files anywhere.
+        _denied: >-
+          {{ ['volumes_from', 'group_add', 'sysctls', 'runtime', 'cgroup_parent', 'device_cgroup_rules',
+              'use_api_socket', 'post_start', 'pre_stop', 'gpus', 'configs', 'secrets'] }}
         _shared: >-
-          {{ ['pid', 'ipc', 'network_mode', 'cgroup']
+          {{ ['pid', 'ipc', 'network_mode', 'cgroup', 'uts']
              | select('in', _svc) | map('extract', _svc) | map('string')
              | select('match', '^(host|service:|container:)') | list }}
       ansible.builtin.assert:
@@ -1312,7 +1324,10 @@
           - _svc.userns_mode | default('') != 'host'
           - _svc.devices | default([]) | length == 0
           - _bad_vols | length == 0
-          - _svc.keys() | select('in', ['volumes_from', 'group_add', 'sysctls', 'runtime', 'cgroup_parent', 'device_cgroup_rules']) | list | length == 0
+          - _svc.keys() | select('in', _denied) | list | length == 0
+          # The override's /tmp only: a tmpfs over the data dir would hide
+          # what gnoland reads there.
+          - ([_svc.tmpfs] if _svc.tmpfs is string else _svc.tmpfs | default([])) | map('string') | list == ['/tmp']
           - _svc.pids_limit | default(0) | int == gnosupervisor_pids_limit | int
           - _svc.read_only | default(false) | bool
           - _svc.user | default('') == '0:0'
@@ -1320,8 +1335,8 @@
           {{ _gnosupervisor_n.dir }}/docker-compose.yml widens the {{ _gnosupervisor_n.service }}
           container once merged with the override (privileged, capabilities
           {{ _caps }}, cap_drop {{ _drop }}, security_opt {{ _sec }}, shared
-          namespaces {{ _shared }}, devices, volumes_from, group_add, sysctls,
-          runtime, cgroup_parent, mounts {{ _bad_vols }} (read-write: the data
+          namespaces {{ _shared }}, devices, {{ _denied | join(', ') }}, a tmpfs
+          other than /tmp, mounts {{ _bad_vols }} (read-write: the data
           dir and the cache only, and signer_socket_dir; read-only: files
           whose real path is under the node's dir, neither in nor around another
           node's data dir, a signer socket dir or the signer's own dir; no mount
@@ -1333,17 +1348,24 @@
         - not ansible_check_mode
 
     # A validator signing over tcp://: gnoland listens (tmkms) or dials
-    # (gnokms) on the container's networks. A loopback address stays in the
-    # container's own network namespace; any other address (0.0.0.0, a
-    # service name, an IP) is reachable from every service on those
-    # networks. No service of the dir outside gnosupervisor_signer_network_peers
-    # (the sentry, for one) may share a network with the validator, nor its
-    # network namespace (network_mode service: or container:, refused even
-    # with a loopback address), nor the host's (network_mode: host reaches the
-    # containers' bridge addresses).
+    # (gnokms) on the container's networks. A loopback address (a literal
+    # 127.x.x.x or ::1: a name could be mapped elsewhere) stays in the
+    # container's network namespace: only services that share it reach it
+    # (network_mode service:, followed from service to service). Any other
+    # address (0.0.0.0, a service name, an IP) is reachable from every
+    # service on the validator's networks, and on the signer service's when
+    # the address names one (gnokms), compared by Docker network name; from
+    # network_mode: host too (it reaches the containers' bridge addresses).
+    # Docker's default bridge and external networks are shared with other
+    # projects: refused for such an address. Only the services of
+    # gnosupervisor_signer_network_peers may reach the signer, never another
+    # supervised node of the dir. Every profile counts (merged config read
+    # with --profile '*').
     - name: Refuse a tcp signer another service of the dir can reach
       vars:
-        _svcs: "{{ (_gnosupervisor_merged.stdout | from_json).services }}"
+        _cfg: "{{ _gnosupervisor_merged.stdout | from_json }}"
+        _svcs: "{{ _cfg.services }}"
+        _nets: "{{ _cfg.networks | default({}, true) }}"
         _me: "{{ _gnosupervisor_n.service }}"
         _sig: "{{ _gnosupervisor_val_signer.stdout | from_json }}"
         _addr: "{{ _sig.addresses[_sig.signers[0]] | string }}"
@@ -1352,19 +1374,66 @@
              | regex_replace('^(\[[^\]]*\]|[^:/]*).*$', '\1')
              | regex_replace('^\[(.*)\]$', '\1') | lower }}
         _loopback: >-
-          {{ _host is match('^(127\.[0-9]+\.[0-9]+\.[0-9]+|localhost|::1)$') }}
-        _my_nets: "{{ (_svcs[_me].networks | default({}, true)).keys() | list }}"
+          {{ _host is match('^127(\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){3}$') or _host == '::1' }}
+        _exempt: >-
+          {%- set out = [] -%}
+          {%- set dir_nodes = gnosupervisor_nodes | selectattr('dir', 'defined')
+                              | selectattr('service', 'defined') | list -%}
+          {%- for p in gnosupervisor_signer_network_peers -%}
+          {%- set ns = namespace(node=false) -%}
+          {%- for nd in dir_nodes -%}
+          {%- if (nd.dir | regex_replace('/+$', '')) == _gnosupervisor_n.dir and nd.service | string == p -%}
+          {%- set ns.node = true -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {%- if not ns.node -%}
+          {%- set _ = out.append(p) -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {{ out }}
         _reach: >-
           {%- set out = [] -%}
-          {%- for name, s in _svcs.items() if name != _me and name not in gnosupervisor_signer_network_peers -%}
-          {%- set nm = s.network_mode | default('', true) | string -%}
-          {%- set shared = (s.networks | default({}, true)).keys() | select('in', _my_nets) | list -%}
-          {%- if nm == 'service:' ~ _me or nm.startswith('container:') -%}
-          {%- set _ = out.append(name ~ ' (network_mode ' ~ nm ~ ')') -%}
-          {%- elif not _loopback | bool and nm == 'host' -%}
+          {%- set ns = namespace(r=[], ext=[]) -%}
+          {%- set owners = [_me] + ([_host] if _host in _svcs and _host != _me else []) -%}
+          {%- for o in owners -%}
+          {%- for k in (_svcs[o].networks | default({}, true)).keys() -%}
+          {%- set ns.r = ns.r + [(_nets[k] | default({}, true)).name | default(k, true)] -%}
+          {%- if (_nets[k] | default({}, true)).external | default(false) -%}
+          {%- set ns.ext = ns.ext + [k] -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {%- endfor -%}
+          {%- set my_mode = _svcs[_me].network_mode | default('', true) | string -%}
+          {%- if not _loopback | bool and my_mode == 'bridge' -%}
+          {%- set _ = out.append(_me ~ ' (network_mode bridge: Docker\'s default bridge, shared by every container)') -%}
+          {%- endif -%}
+          {%- if not _loopback | bool and ns.ext | length > 0 -%}
+          {%- set _ = out.append(_me ~ ' (external network ' ~ ns.ext | unique | join(', ') ~ ', shared with other projects)') -%}
+          {%- endif -%}
+          {%- for name, s in _svcs.items() if name != _me and name not in _exempt -%}
+          {%- set t = namespace(n=name, mode='') -%}
+          {%- for _ in range(8) -%}
+          {%- set m = _svcs[t.n].network_mode | default('', true) | string -%}
+          {%- if m.startswith('service:') and m[8:] in _svcs and m[8:] != t.n -%}
+          {%- set t.n = m[8:] -%}
+          {%- else -%}
+          {%- set t.mode = m -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {%- set tn = namespace(r=[]) -%}
+          {%- for k in (_svcs[t.n].networks | default({}, true)).keys() -%}
+          {%- set tn.r = tn.r + [(_nets[k] | default({}, true)).name | default(k, true)] -%}
+          {%- endfor -%}
+          {%- set shared = tn.r | select('in', ns.r) | unique | list -%}
+          {%- if t.n == _me -%}
+          {%- set _ = out.append(name ~ ' (in the validator\'s network namespace)') -%}
+          {%- elif t.mode.startswith('container:') or t.mode.startswith('service:') -%}
+          {%- set _ = out.append(name ~ ' (network_mode ' ~ t.mode ~ ')') -%}
+          {%- elif not _loopback | bool and t.mode == 'host' -%}
           {%- set _ = out.append(name ~ ' (network_mode host)') -%}
           {%- elif not _loopback | bool and shared | length > 0 -%}
-          {%- set _ = out.append(name ~ ' (network ' ~ shared | join(', ') ~ ')') -%}
+          {%- set _ = out.append(name ~ ' (network ' ~ shared | join(', ')
+                                 ~ ((', through ' ~ t.n) if t.n != name else '') ~ ')') -%}
           {%- endif -%}
           {%- endfor -%}
           {{ out }}
@@ -1374,13 +1443,13 @@
         fail_msg: >-
           {{ _gnosupervisor_n.dir }} {{ _gnosupervisor_n.service }}: config.toml
           signs through {{ _sig.signers[0] }} at {{ _addr }}, which
-          {{ 'other services reach' if not _loopback | bool else 'services sharing the network namespace reach' }}:
+          {{ 'others reach' if not _loopback | bool else 'services sharing the network namespace reach' }}:
           {{ _reach | join('; ') }}. A sentry must never reach a validator's
           signer. Use a unix:// socket (signer_socket_dir), a loopback address
           (127.0.0.1) with the signer in the validator's network namespace, or put
           the validator and its signer on a compose network of their own that
-          the sentry is not on (other services allowed there:
-          gnosupervisor_signer_network_peers = {{ gnosupervisor_signer_network_peers | join(', ') }}).
+          the sentry is not on (other services allowed there, never a supervised
+          node of the dir: {{ _exempt | join(', ') }}, from gnosupervisor_signer_network_peers).
       when:
         - _gnosupervisor_n.state == 'present'
         - not ansible_check_mode
@@ -1969,11 +2038,24 @@
 # its copy, and Docker would make a dir of a missing bind source at its next
 # start. A later run removes what is left.
 - name: Work out the ledger copies no block uses any more
+  vars:
+    # Another block still names the shared copy: a volume, short or long
+    # syntax, whose source is gnosupervisor-upgrades.json.
+    _legacy_named: >-
+      {%- set ns = namespace(hit=false) -%}
+      {%- for blk in _gnosupervisor_override_others.values() if blk is mapping -%}
+      {%- for v in blk.volumes | default([], true) -%}
+      {%- set src = (v.source | default('') if v is mapping else (v | string).split(':')[0]) | string -%}
+      {%- if (src | basename) == 'gnosupervisor-upgrades.json' -%}
+      {%- set ns.hit = true -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {%- endfor -%}
+      {{ ns.hit }}
   ansible.builtin.set_fact:
     _gnosupervisor_ledger_unused: >-
       {{ ([_gnosupervisor_ledger] if _gnosupervisor_n.state == 'absent' else [])
-         + ([] if 'gnosupervisor-upgrades.json:' in (_gnosupervisor_override_others | to_json)
-            else [_gnosupervisor_legacy_ledger]) }}
+         + ([] if _legacy_named | bool else [_gnosupervisor_legacy_ledger]) }}
 
 - name: Look at the unused ledger copies
   ansible.builtin.stat:

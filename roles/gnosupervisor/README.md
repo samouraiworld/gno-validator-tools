@@ -65,7 +65,8 @@ Per host (`gnosupervisor_enabled: true` and `gnosupervisor_nodes`):
    - after rendering the override, refuses a `docker-compose.yml` that widens
      the merged container (privileged, other capabilities, a host namespace,
      devices, `seccomp`/`apparmor` options, shared namespaces, `volumes_from`,
-     `sysctls` and the like, another `pids_limit`, `read_only` or user). gnoland
+     `sysctls`, `use_api_socket`, `post_start`/`pre_stop`, `configs`/`secrets`,
+     another `tmpfs` and the like, another `pids_limit`, `read_only` or user). gnoland
      runs as root, so the only read-write mounts allowed are the data dir and
      the release cache (and a validator's `signer_socket_dir`, the signer's
      socket dir, when set); read-only mounts must be files under the node's
@@ -416,14 +417,20 @@ and nothing stops a change made on the host after the run.
   the merged compose config must bind it read-write exactly once, on the
   socket's dir (`dirname <path>`).
 - A `tcp://` signer needs no mount, but no service that could be a sentry
-  may reach it. A loopback address (`127.0.0.1`, `::1`, `localhost`) stays in
-  the validator's network namespace: no other service may share that
-  namespace (`network_mode: service:<validator>` or `container:`). Any other
-  address (`0.0.0.0`, an empty host, a service name, an IP) is reachable on
-  the validator's compose networks: no other service of the dir may share
-  one of them (nor run with `network_mode: host`), except those named in
-  `gnosupervisor_signer_network_peers` (default `tmkms`, `gnokms`,
-  `otel-collector`). Use, in this order: a `unix://` socket; `127.0.0.1` with
+  may reach it. A loopback address (a literal `127.x.x.x` or `::1`; a name
+  such as `localhost` is not one) stays in the validator's network
+  namespace: no other service may share it (`network_mode: service:`,
+  followed from service to service, or `container:`). Any other address
+  (`0.0.0.0`, an empty host, a service name, an IP) is reachable on the
+  validator's compose networks, and on the signer service's when the
+  address names a service (gnokms): no other service of the dir may share
+  one of them, compared by Docker network name, directly or through another
+  service's namespace, nor run with `network_mode: host`; the validator may
+  not use Docker's default bridge (`network_mode: bridge`) or an external
+  network. Exempt: the services named in `gnosupervisor_signer_network_peers`
+  (default `tmkms`, `gnokms`, `otel-collector`), unless the inventory lists
+  them as nodes of the dir. Services under a compose profile count. Use, in
+  this order: a `unix://` socket; `127.0.0.1` with
   the signer in the validator's network namespace; or a compose network of
   the validator and its signer only, with the sentry on another network.
   `compose/validator-alone/` with a remote tmkms (`TMKMS.md`) passes as it is
@@ -442,10 +449,17 @@ and nothing stops a change made on the host after the run.
   resolve (links followed) to a path under the node's dir, never `/`. No
   mount may be on, in or around a path the supervisor or gnoland relies on
   (`/gnoroot/gnoland-data`, `/cache`, `/etc/gnosupervisor`, `/usr`, `/bin`,
-  `/sbin`, `/lib*`, `/etc/ssl`, `/etc/passwd`, `/etc/group`, `/proc`, `/sys`,
-  `/dev`, `/tmp`), besides the role's own mounts (data dir, cache, ledger,
-  signer socket dir) and `genesis.json` in the data dir. So a file under the
-  dir cannot stand in for `config/config.toml` or the ledger.
+  `/sbin`, `/lib*`, `/etc/ssl`, `/etc/passwd`, `/etc/group`, `/etc/hosts`,
+  `/etc/resolv.conf`, `/etc/nsswitch.conf`, `/etc/ld.so.preload`, `/proc`,
+  `/sys`, `/dev`, `/tmp`), besides the role's own mounts (data dir, cache,
+  ledger) and `genesis.json` in the data dir; the signer socket dir goes on
+  the socket's dir only. A read-only source may not sit in any data dir or
+  release cache, this node's included (gnoland writes there and could leave
+  a link that Docker follows at the next start), and a path with a control
+  character is refused. `configs`, `secrets`, `use_api_socket`,
+  `post_start`, `pre_stop`, `gpus`, `uts: host` and any `tmpfs` but the
+  override's `/tmp` are refused too. So a file under the dir cannot stand in
+  for `config/config.toml` or the ledger.
 
 The supervisor never restores a validator on its own either: heal alerts
 `heal-restore-proposed` and the operator decides.

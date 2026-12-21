@@ -37,7 +37,8 @@ def find(tasks, name):
 
 
 doc = yaml.safe_load(open(NODE))
-vol_vars = find(doc, "Refuse a docker-compose.yml that widens the supervised container")["vars"]
+vol_task = find(doc, "Refuse a docker-compose.yml that widens the supervised container")
+vol_vars = vol_task["vars"]
 sig_vars = find(doc, "Refuse a tcp signer another service of the dir can reach")["vars"]
 
 D = "/srv/n"
@@ -55,6 +56,8 @@ BASE = {
     "_gnosupervisor_node_index": 1,
     "_gnosupervisor_real_sockets": [D + "/tmkms/run"],
     "_gnosupervisor_real_socket_parents": [D + "/tmkms"],
+    "_gnosupervisor_real_cache": ["/var/cache/gnosupervisor/abc-sentry", "/var/cache/gnosupervisor/abc-validator"],
+    "gnosupervisor_nodes": [{"dir": D, "service": "sentry"}, {"dir": D, "service": "validator"}],
     "gnosupervisor_signer_network_peers": ["tmkms", "gnokms", "otel-collector"],
 }
 
@@ -92,11 +95,18 @@ MOUNTS = {
     "cache read-write inside the data dir": (
         [("bind", "/var/cache/gnosupervisor/abc-validator", "/gnoroot/gnoland-data/wal", False, None)], True),
     "read-only file under the dir elsewhere": ([("bind", D + "/x.yaml", "/etc/otel/x.yaml", True, D + "/x.yaml")], False),
+    "read-only file in this node's own data dir (gnoland writes there)": (
+        [("bind", D + "/validator/gnoland-data/genesis.json", "/gnoroot/gnoland-data/genesis.json", True,
+          D + "/validator/gnoland-data/genesis.json")], True),
+    "signer socket dir mounted over /usr/bin": ([("bind", D + "/tmkms/run", "/usr/bin", False, None)], True),
+    "a file over /etc/hosts": ([("bind", D + "/hosts", "/etc/hosts", True, D + "/hosts")], True),
+    "a source with a newline (realpath prints two lines)": (
+        [("bind", D + "/a\n" + D + "/ok", "/x", True, D + "/a\n" + D + "/ok")], True),
 }
 
 
 def svc(nets=None, mode=None):
-    out = {}
+    out = {"image": "x"}
     if nets is not None:
         out["networks"] = {n: None for n in nets}
     if mode:
@@ -131,6 +141,30 @@ SIGNERS = {
                                "gnokms": svc(["signer"])}, ["sentry"]),
     "a remote IP with a host-network service": (
         "tcp://10.0.0.5:26659", {"validator": svc(["default"]), "sentry": svc(mode="host")}, ["sentry"]),
+    "sentry in otel-collector's namespace, otel on the validator's network": (
+        "tcp://0.0.0.0:26659", {"validator": svc(["default"]), "otel-collector": svc(["default"]),
+                                "sentry": svc(mode="service:otel-collector")}, ["sentry"]),
+    "sentry in tmkms's namespace, tmkms in the validator's": (
+        "tcp://127.0.0.1:26659", {"validator": svc(["default"]), "tmkms": svc(mode="service:validator"),
+                                  "sentry": svc(mode="service:tmkms")}, ["sentry"]),
+    "same Docker network under two compose keys": (
+        "tcp://0.0.0.0:26659", {"validator": svc(["a"]), "sentry": svc(["b"])}, ["sentry"],
+        {"a": {"name": "vst_a"}, "b": {"name": "vst_a"}}),
+    "validator on Docker's default bridge": (
+        "tcp://0.0.0.0:26659", {"validator": svc(mode="bridge")}, ["validator"]),
+    "validator on an external network": (
+        "tcp://0.0.0.0:26659", {"validator": svc(["shared"])}, ["validator"],
+        {"shared": {"name": "shared", "external": True}}),
+    "gnokms also on the sentry's network": (
+        "tcp://gnokms:26659", {"validator": svc(["signer"]), "gnokms": svc(["signer", "p2p"]),
+                               "sentry": svc(["p2p"])}, ["sentry"]),
+    "a supervised node named like a signer peer": (
+        "tcp://0.0.0.0:26659", {"validator": svc(["default"]), "otel-collector": svc(["default"])},
+        ["otel-collector"], None, [{"dir": D, "service": "otel-collector"}, {"dir": D, "service": "validator"}]),
+    "localhost is a name, not loopback": (
+        "tcp://localhost:26659", {"validator": svc(["default"]), "sentry": svc(["default"])}, ["sentry"]),
+    "127.0.0.300 is not an address": (
+        "tcp://127.0.0.300:26659", {"validator": svc(["default"]), "sentry": svc(["default"])}, ["sentry"]),
 }
 
 
@@ -151,19 +185,60 @@ def mount_task(name, extra, refused):
         "fail_msg": "refused: {{ _bad_vols }}", "quiet": True}}
 
 
-def signer_task(name, addr, services, refused):
+def signer_task(name, addr, services, refused, networks=None, nodes=None):
     v = dict(BASE)
-    v["_gnosupervisor_merged"] = {"stdout": json.dumps({"services": services})}
+    if networks is None:
+        names = sorted({k for s in services.values() for k in (s.get("networks") or {})})
+        networks = {k: {"name": "vst_" + k} for k in names}
+    if nodes is not None:
+        v["gnosupervisor_nodes"] = nodes
+    v["_gnosupervisor_merged"] = {"stdout": json.dumps({"services": services, "networks": networks})}
     v["_gnosupervisor_val_signer"] = {"stdout": json.dumps(
         {"signers": ["tmkms_listener"], "addresses": {"tmkms_listener": addr}})}
     v.update(sig_vars)
     v["_want_refused"] = refused
     return {"name": "signer: " + name, "vars": v, "ansible.builtin.assert": {
-        "that": ["_reach | map('regex_replace', ' .*', '') | list == _want_refused"],
+        "that": ["_reach | map('regex_replace', ' .*', '') | list | sort == _want_refused | sort"],
         "fail_msg": "refused: {{ _reach }}", "quiet": True}}
 
 
+# The whole widening check on the merged service the override renders,
+# plus one key from docker-compose.yml. name: (extra keys, refused?)
+WIDEN = {
+    "the override alone": ({}, False),
+    "use_api_socket": ({"use_api_socket": True}, True),
+    "post_start with privileged": ({"post_start": [{"command": ["sh"], "user": "root", "privileged": True}]}, True),
+    "pre_stop": ({"pre_stop": [{"command": ["sh"]}]}, True),
+    "configs over config.toml": ({"configs": [{"source": "c", "target": "/gnoroot/gnoland-data/config/config.toml"}]}, True),
+    "secrets": ({"secrets": [{"source": "s"}]}, True),
+    "a tmpfs over the data dir's secrets": ({"tmpfs": ["/tmp", "/gnoroot/gnoland-data/secrets"]}, True),
+    "uts: host": ({"uts": "host"}, True),
+}
+
+
+def widen_task(name, extra, refused):
+    vols, ro_real = [], []
+    for typ, src, tgt, ro, real in PLAIN:
+        vols.append({"type": typ, "source": src, "target": tgt, "read_only": ro})
+        if ro:
+            ro_real.append(real)
+    merged = {"volumes": vols, "cap_drop": ["ALL"], "cap_add": ["SETUID", "SETGID"],
+              "security_opt": ["no-new-privileges:true"], "pids_limit": 512, "read_only": True,
+              "user": "0:0", "tmpfs": ["/tmp"]}
+    merged.update(extra)
+    v = dict(BASE)
+    v["_gnosupervisor_merged"] = {"stdout": json.dumps({"services": {"validator": merged}})}
+    v["_gnosupervisor_ro_real"] = {"stdout_lines": ro_real}
+    v["gnosupervisor_pids_limit"] = 512
+    v.update(vol_vars)
+    cond = " and ".join("(" + c + ")" for c in vol_task["ansible.builtin.assert"]["that"])
+    v["_want_refused"] = refused
+    return {"name": "widen: " + name, "vars": v, "ansible.builtin.assert": {
+        "that": ["(not (" + cond + ")) == _want_refused"], "quiet": True}}
+
+
 tasks = [mount_task(n, *c) for n, c in MOUNTS.items()]
+tasks += [widen_task(n, *c) for n, c in WIDEN.items()]
 tasks += [signer_task(n, *c) for n, c in SIGNERS.items()]
 play = [{"name": "gnosupervisor validator guards", "hosts": "localhost", "gather_facts": False,
          "tasks": tasks}]
@@ -173,5 +248,5 @@ with tempfile.TemporaryDirectory() as tmp:
     with open(path, "w") as f:
         yaml.safe_dump(play, f, sort_keys=False, width=1000)
     r = subprocess.run(["ansible-playbook", "-i", "localhost,", "-c", "local", path])
-print("%d mount cases, %d signer cases: %s" % (len(MOUNTS), len(SIGNERS), "ok" if r.returncode == 0 else "FAILED"))
+print("%d mount cases, %d widening cases, %d signer cases: %s" % (len(MOUNTS), len(WIDEN), len(SIGNERS), "ok" if r.returncode == 0 else "FAILED"))
 sys.exit(r.returncode)
