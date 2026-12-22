@@ -576,18 +576,28 @@ switch or a restore.
   `starting gnoland`. Only gno-node-supervisor v0.3.0 or later reads the hold:
   - a rollback (`state: absent`) of a held node is refused, before any change
     and again just before the recreate (the plain image would start gnoland);
-  - a run that changes a held node's files is refused unless the image's
-    `org.opencontainers.image.version` label is v0.3.0 or later (a local
-    build has no label; the label is what the image says, not a proof);
+  - a run that would recreate a held node's container is refused unless the
+    image's `org.opencontainers.image.version` label is v0.3.0 or later (a
+    local build has no label; the label is what the image says, not a
+    proof). The check is made whenever the run brings the container in line,
+    not only when this run changed the files: an override written earlier
+    with `gnosupervisor_recreate: false`, or an edited `.env` or
+    `docker-compose.yml`, recreates it too. Only a container whose compose
+    config hash is unchanged (compose leaves it alone) may stay on an older
+    image;
+  - a held node whose new supervisor logs `starting gnoland` after the
+    recreate fails the run at once;
   - a run that fails once compose up started on a node that is now held
-    keeps the new files and the container (the previous ones may ignore the
-    hold), and says so;
+    keeps the new files, the new ledger copy and the container (the previous
+    ones may ignore the hold), and says so. A run refused before compose up
+    puts the previous files back on disk and leaves the container alone;
   - `gnosupervisor_webhook_url` with a published image labelled below v0.3.0
     is refused before any change.
 
   The hold fences this supervisor only, not another host or a gnoland
   started by hand: a failover still needs the other node kept off the key
-  until the `operator-hold` alert. A rollback (`state: absent`) is refused
+  until an `operator-hold` alert logged after the `hold` and no `gnoland
+  start` process in the container (the operator README's wait checks both). A rollback (`state: absent`) is refused
   whenever the hold file is there, even on a node already plain: remove a
   stale hold file by hand.
 

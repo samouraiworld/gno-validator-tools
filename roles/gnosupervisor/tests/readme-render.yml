@@ -88,6 +88,10 @@
           - "docker compose exec validator gnosupervisor plan-removal --data-dir=/gnoroot/gnoland-data --until=48h --reason=re-key"
           - "Validator failover: hold `validator` here first"
           - "docker compose exec sentry gnosupervisor unhold --data-dir=/gnoroot/gnoland-data"
+          - "until docker compose logs --since \"$T\" validator | grep -q '\"alert\":\"operator-hold\"'"
+          - "&& ! docker compose top validator | grep -q 'gnoland start'; do sleep 2; done; echo out"
+          - "run it\nalone, never in the same paste as the hold"
+          - "`out` line of the wait above and `gnosupervisor_state{state=\"held\"}` at 1"
           - "curl -s http://127.0.0.1:9465/metrics | grep 'gnosupervisor_state{state=\"held\"}'"
           - "`gnosupervisor_validator_in_set` at 0"
           - "`gnosupervisor-webhook-url-<service>` (one file"
@@ -97,6 +101,7 @@
           - "count two outages for the validator"
           - "`halt-state-unknown`"
         not_want:
+          - "| tail -n 1   # wait for this line"
           - "snapshotter"
           - "/root/other"
           - "switches by itself"
