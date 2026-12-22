@@ -31,7 +31,7 @@ gnosupervisor_src_dir: "/opt/gno-node-supervisor"
 # --- Alert webhook -----------------------------------------------------------
 # Empty (the default): the webhook URL is read from GNOSUPERVISOR_WEBHOOK_URL
 # in <dir>/gnosupervisor.env, filled by hand on the host (mode 0600).
-# Set (an http(s) URL, from Ansible Vault, never in plain text): the role writes
+# Set (an https:// URL, from Ansible Vault, never in plain text): the role writes
 # it to <dir>/gnosupervisor-webhook-url-<service> (root, mode 0600, never
 # logged), passes --webhook-url-file, and removes the URL from
 # gnosupervisor.env once every node of the dir runs with the file. gnoland

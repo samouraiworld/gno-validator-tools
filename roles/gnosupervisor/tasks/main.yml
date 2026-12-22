@@ -232,19 +232,24 @@
       one dir ({{ _gnosupervisor_dirs }} resolve to {{ _gnosupervisor_real_dirs }}).
       Give each node its own paths and each dir one spelling.
 
-# The URL carries a token: no task that reads it logs it, and the check
-# names no value.
+# The URL carries a token: no task that writes it logs it, and this check
+# shows no value (an assert result holds the condition and the message
+# only). Blanks around it are dropped (a vaulted value may end with a
+# newline). https only: the token travels in the URL. Printable ASCII, a host,
+# and 8191 characters at most: the file (URL and newline) must stay within
+# the supervisor's 8 KiB, and the supervisor refuses a URL without a host.
 - name: Assert the webhook URL
   ansible.builtin.assert:
     that:
       - gnosupervisor_webhook_url | length == 0
-        or (gnosupervisor_webhook_url is match('^https?://[^\\s]+$')
-            and gnosupervisor_webhook_url | length <= 8192)
+        or (gnosupervisor_webhook_url | trim is match('^https://[^/?#@\\x00-\\x20\\x7f-\\uffff]+([/?#][\\x21-\\x7e]*)?\\Z')
+            and gnosupervisor_webhook_url | trim is match('^[\\x21-\\x7e]+\\Z')
+            and gnosupervisor_webhook_url | trim | length <= 8191)
     fail_msg: >-
-      gnosupervisor_webhook_url must be empty or one http(s) URL on one line,
-      8 KiB at most, without blanks (the value is not shown).
+      gnosupervisor_webhook_url must be empty or one https:// URL with a host,
+      printable ASCII without blanks or user info, 8191 characters at most
+      (the value is not shown).
     quiet: true
-  no_log: true
 
 - name: Set the supervisor image reference
   ansible.builtin.set_fact:
@@ -416,6 +421,30 @@
   register: _gnosupervisor_image_pulled
   changed_when: "'Downloaded newer image' in _gnosupervisor_image_pulled.stdout"
 
+# The release the image says it is (label org.opencontainers.image.version;
+# a local build has none): only v0.3.0 or later reads the operator's hold,
+# so node.yml refuses to recreate a held node with anything older.
+- name: Read the supervisor image's release label
+  ansible.builtin.command:
+    argv:
+      - docker
+      - image
+      - inspect
+      - --format
+      - "{{ '{{' }} index .Config.Labels \"org.opencontainers.image.version\" {{ '}}' }}"
+      - "{{ _gnosupervisor_image_ref }}"
+  register: _gnosupervisor_image_label
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: _gnosupervisor_any_present | bool
+
+- name: Keep the supervisor image's release
+  ansible.builtin.set_fact:
+    _gnosupervisor_image_version: >-
+      {{ (_gnosupervisor_image_label.stdout | default('') | trim)
+         if _gnosupervisor_image_label.rc | default(1) == 0 else '' }}
+
 # --- Nodes ---------------------------------------------------------------------
 - name: Apply each node
   ansible.builtin.include_tasks: node.yml
@@ -443,6 +472,33 @@
     - _gnosupervisor_webhook_on | bool
     - gnosupervisor_recreate | bool
   no_log: true
+
+# Without gnosupervisor_webhook_url the URL is read from gnosupervisor.env:
+# a dir whose file sets none sends no alert (after a move back from the file
+# form, the line is gone). Counted only, never printed.
+- name: Count the webhook URLs set in gnosupervisor.env
+  ansible.builtin.command:
+    argv: [grep, -cE, '^[[:space:]]*(export[[:space:]]+)?GNOSUPERVISOR_WEBHOOK_URL[[:space:]]*=[[:space:]]*[^[:space:]#]', "{{ item }}/gnosupervisor.env"]
+  loop: "{{ _gnosupervisor_readme_dirs }}"
+  register: _gnosupervisor_env_urls
+  changed_when: false
+  # rc 1: none set; rc 2: no file (check mode before the first run).
+  failed_when: false
+  check_mode: false
+  when: not _gnosupervisor_webhook_on | bool
+
+- name: Say which dirs send no alert
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: {{ item.item }}/gnosupervisor.env sets no GNOSUPERVISOR_WEBHOOK_URL
+      and gnosupervisor_webhook_url is empty: the supervisors of this dir send
+      no alert. Fill it, then recreate each node (docker compose up -d --no-deps <service>).
+  loop: "{{ _gnosupervisor_env_urls.results | default([]) }}"
+  loop_control:
+    label: "{{ item.item | default('?') }}"
+  when:
+    - item is not skipped
+    - item.rc | default(0) != 0
 
 # --- Operator README ---------------------------------------------------------------
 # Written after every node is in line, from the inventory only. No handler and
