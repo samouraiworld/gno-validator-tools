@@ -59,6 +59,9 @@ services:
 {% if n.metrics_bind | length > 0 %}
       - --metrics-addr=0.0.0.0:9464
 {% endif %}
+{% if _gnosupervisor_webhook_on | bool %}
+      - --webhook-url-file=/etc/gnosupervisor/webhook-url
+{% endif %}
 {% for a in n.extra_args %}
       - {{ a | to_json }}
 {% endfor %}
@@ -86,10 +89,22 @@ services:
     security_opt: ["no-new-privileges:true"]
     read_only: true
     tmpfs: [/tmp]
+{% if _gnosupervisor_webhook_on | bool %}
+    # The webhook URL comes from the file below (gnosupervisor_webhook_url):
+    # empty here, any GNOSUPERVISOR_WEBHOOK_URL left in gnosupervisor.env is
+    # ignored (the supervisor refuses both).
+    env_file: [./gnosupervisor.env]
+    environment:
+      GNOSUPERVISOR_WEBHOOK_URL: ""
+{% else %}
     # GNOSUPERVISOR_WEBHOOK_URL, filled by hand on the host (mode 0600).
     env_file: [./gnosupervisor.env]
+{% endif %}
     volumes:
       - {{ ('./gnosupervisor-upgrades-' ~ n.service ~ '.json:/etc/gnosupervisor/upgrades.json:ro') | to_json }}
+{% if _gnosupervisor_webhook_on | bool %}
+      - {{ ('./gnosupervisor-webhook-url-' ~ n.service ~ ':/etc/gnosupervisor/webhook-url:ro') | to_json }}
+{% endif %}
       - {{ (n.cache_dir ~ ':/cache') | to_json }}
 {% if n.metrics_bind | length > 0 %}
     ports:

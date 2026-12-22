@@ -31,8 +31,15 @@
           - "Before the halt, stop the snapshot timer"
           - "`halt-ready-manual`"
           - "-i INVENTORY install-gnosupervisor.yml"
+          - "docker compose exec snapshotter gnosupervisor hold --data-dir=/gnoroot/gnoland-data --reason=maintenance"
+          - "exits with code 143 (130 on SIGINT): expected, not a failure."
+          - "No node of this dir publishes metrics"
+          - "Alerts go to the webhook in `gnosupervisor.env`"
         not_want:
           - "`validator`"
+          - "plan-removal"
+          - "Validator failover"
+          - "gnosupervisor-webhook-url-"
           - "in this order"
           - "in inventory order ("
           - "external signer"
@@ -56,8 +63,11 @@
             prepare_only: true
             heal: false
             node_name: onyx-validator
+            metrics_bind: 127.0.0.1:9465
           - { service: snapshotter, dir: /root/other, role: snapshotter }
         image: "ghcr.io/samouraiworld/gno-node-supervisor@sha256:4ae0ca313c1e70e50b411f42b4b21831c3b0989ad1754a1f1e6854616f3a3228"
+        # Never in the README: only whether it is set.
+        webhook: "https://hooks.example/secret-token-1234"
         want:
           - "# gnoland nodes in /root/onyx"
           - "Update them one at a time, in this order: sentry, then validator."
@@ -74,7 +84,14 @@
           - "image `ghcr.io/samouraiworld/gno-node-supervisor@sha256:4ae0ca31"
           - "--limit localhost --check --diff"
           - "Go on with the next node at `switch-started`"
-          - "containers of this dir (the signer included) may stay stopped too."
+          - "containers of this dir (the signer included) follow their own restart policy"
+          - "docker compose exec validator gnosupervisor plan-removal --data-dir=/gnoroot/gnoland-data --until=48h --reason=re-key"
+          - "Validator failover: hold `validator` here first"
+          - "docker compose exec sentry gnosupervisor unhold --data-dir=/gnoroot/gnoland-data"
+          - "curl -s http://127.0.0.1:9465/metrics | grep 'gnosupervisor_state{state=\"held\"}'"
+          - "`gnosupervisor_validator_in_set` at 0"
+          - "`gnosupervisor-webhook-url-<service>` (one file"
+          - "gnoland can read the webhook URL file"
           - "Then check that the validator signs again"
           - "docker compose up -d --no-recreate --no-deps validator"
           - "count two outages for the validator"
@@ -84,6 +101,8 @@
           - "/root/other"
           - "switches by itself"
           - "recreates nothing"
+          - "secret-token-1234"
+          - "Alerts go to the webhook in `gnosupervisor.env`"
       # A heal sentry that switches by itself, listed after the validator, and
       # a node rolled back (state: absent) in the same dir: the validator is
       # still last in the update order, the absent node is not mentioned.
