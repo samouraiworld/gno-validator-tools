@@ -991,6 +991,9 @@
     _gnosupervisor_ledger_touched: false
     _gnosupervisor_up_tried: false
     _gnosupervisor_up_ran: false
+    _gnosupervisor_held_old: false
+    _gnosupervisor_held_stopped: false
+    _gnosupervisor_held_started: false
     _gnosupervisor_was_running: false
 
 - name: Apply the node
@@ -1717,17 +1720,22 @@
       ansible.builtin.set_fact:
         _gnosupervisor_webhook_stale: "{{ _gnosupervisor_webhook_age.stdout | default('') | trim == 'stale' }}"
 
+    - name: Note whether this run changed the node's files
+      ansible.builtin.set_fact:
+        _gnosupervisor_files_changed: >-
+          {{ _gnosupervisor_override_result is changed
+             or _gnosupervisor_override_merged is changed
+             or _gnosupervisor_override_removed is changed
+             or _gnosupervisor_override_pruned is changed
+             or _gnosupervisor_ledger_result is changed
+             or _gnosupervisor_webhook_stale | bool }}
+
     - name: Decide whether to bring the container in line
       ansible.builtin.set_fact:
         _gnosupervisor_up_tried: >-
           {{ gnosupervisor_recreate | bool and not ansible_check_mode
              and (_gnosupervisor_was_running | bool
-                  or _gnosupervisor_override_result is changed
-                  or _gnosupervisor_override_merged is changed
-                  or _gnosupervisor_override_removed is changed
-                  or _gnosupervisor_override_pruned is changed
-                  or _gnosupervisor_ledger_result is changed
-                  or _gnosupervisor_webhook_stale | bool) }}
+                  or _gnosupervisor_files_changed | bool) }}
 
     # A recreate stops the supervisor: never in the middle of a switch or a
     # restore. Read last, just before the recreate; a switch or a restore
@@ -1792,14 +1800,16 @@
     # The operator's hold, just before the recreate (it may have been set
     # since the start of the run). Only a supervisor of v0.3.0 or later reads
     # it: the plain image (a rollback, whatever the override held) and an
-    # older supervisor image would start gnoland.
+    # older supervisor image would start gnoland. Read with
+    # gnosupervisor_recreate false too: files written for an image that
+    # ignores the hold would start gnoland at the next compose up.
     - name: Look for the operator's hold before the recreate
       ansible.builtin.stat:
         path: "{{ _gnosupervisor_n.data_dir }}/gnosupervisor.hold"
         follow: false
         get_checksum: false
       register: _gnosupervisor_live_hold
-      when: _gnosupervisor_up_tried | bool
+      when: not ansible_check_mode
 
     - name: Refuse a rollback of a node under the operator's hold
       ansible.builtin.assert:
@@ -1811,64 +1821,59 @@
           (gnosupervisor unhold, once no other node signs with its key), then
           run again.
       when:
+        - _gnosupervisor_up_tried | bool
         - _gnosupervisor_live_hold is not skipped
         - _gnosupervisor_n.state == 'absent'
 
-    # Whatever this run changed: compose up recreates the container whenever
-    # its compose config differs from the one it was created with (files
-    # written by an earlier run with gnosupervisor_recreate false, an edited
-    # .env or docker-compose.yml). Only a container compose leaves as it is
-    # (same config hash, no forced recreate) may stay on an image without a
-    # v0.3.0 or later label; anything else, or any doubt, is refused.
-    - name: Read whether compose up would recreate the held container
-      ansible.builtin.shell:
-        cmd: >-
-          id=$(docker compose ps --all --quiet {{ _gnosupervisor_n.service | quote }}) || exit 1;
-          [ -n "$id" ] || { echo none; exit 0; };
-          want=$(docker compose config --hash {{ _gnosupervisor_n.service | quote }}) || exit 1;
-          want=${want##* };
-          have=$(docker inspect --format "$FMT" "$id") || exit 1;
-          if [ -n "$want" ] && [ "$want" = "$have" ]; then echo same; else echo differs; fi
-        chdir: "{{ _gnosupervisor_n.dir }}"
-        executable: /bin/bash
-      environment:
-        FMT: "{{ '{{' }}index .Config.Labels \"com.docker.compose.config-hash\"{{ '}}' }}"
-      register: _gnosupervisor_held_hash
-      changed_when: false
-      failed_when: false
-      when:
-        - _gnosupervisor_live_hold is not skipped
-        - _gnosupervisor_live_hold.stat.exists
-        - _gnosupervisor_n.state == 'present'
-
-    - name: Refuse to recreate a held node with a supervisor that ignores the hold
+    # Only gno-node-supervisor v0.3.0 or later reads the hold. A held node
+    # whose image has no such label (an older release, a local build) keeps
+    # its container as it is: compose up is not run, since compose also
+    # recreates on what no file shows (a new image behind the same tag,
+    # networks, volumes). A run that changed its files (with
+    # gnosupervisor_recreate false too) is refused: the next compose up, by
+    # hand or by a run, would start gnoland under the hold.
+    - name: Note whether the held node runs an image that may ignore the hold
       vars:
         _v: "{{ _gnosupervisor_image_version | default('') | regex_replace('^v', '') }}"
+      ansible.builtin.set_fact:
+        _gnosupervisor_held_old: >-
+          {{ _gnosupervisor_n.state == 'present'
+             and (_gnosupervisor_live_hold.stat.exists | default(false))
+             and not (_v is match('^[0-9]+[.][0-9]+[.][0-9]+$') and _v is version('0.3.0', '>=')) }}
+
+    - name: Refuse to change a held node's files for a supervisor that ignores the hold
       ansible.builtin.assert:
         that:
-          - not _gnosupervisor_live_hold.stat.exists
-            or (_v is match('^[0-9]+[.][0-9]+[.][0-9]+$') and _v is version('0.3.0', '>='))
-            or (_gnosupervisor_held_hash.rc | default(1) == 0
-                and _gnosupervisor_held_hash.stdout | default('') | trim == 'same'
-                and not _gnosupervisor_webhook_stale | bool)
+          - not _gnosupervisor_files_changed | bool
         fail_msg: >-
           {{ _gnosupervisor_n.data_dir }}/gnosupervisor.hold is there and
           {{ _gnosupervisor_image_ref }} carries release label
           '{{ _gnosupervisor_image_version | default('') }}': only gno-node-supervisor
           v0.3.0 or later reads the hold, an older one (or a local build, which
-          has no label) would start gnoland, and compose up would recreate the
-          container ({{ _gnosupervisor_held_hash.stdout | default('') | trim
-          or (_gnosupervisor_held_hash.stderr | default('') | truncate(120)) }}).
-          Use a v0.3.0 or later image, or lift the hold first.
+          has no label) would start gnoland once compose up recreates the
+          container. The previous files go back. Use a v0.3.0 or later image,
+          or lift the hold first.
+      when: _gnosupervisor_held_old | bool
+
+    - name: Say that the held node's container is left as it is
+      ansible.builtin.debug:
+        msg: >-
+          WARNING: {{ _gnosupervisor_n.dir }} {{ _gnosupervisor_n.service }} is under
+          the operator's hold and {{ _gnosupervisor_image_ref }} has no v0.3.0 or
+          later label: compose up was not run and the container was not checked.
+          Never run docker compose up for it while the hold is there; use a
+          v0.3.0 or later image, or lift the hold, then run again.
       when:
-        - _gnosupervisor_live_hold is not skipped
-        - _gnosupervisor_n.state == 'present'
+        - _gnosupervisor_held_old | bool
+        - _gnosupervisor_up_tried | bool
 
     # From here the container may run the new files (compose up started).
     - name: Note that the container is brought in line
       ansible.builtin.set_fact:
         _gnosupervisor_up_ran: true
-      when: _gnosupervisor_up_tried | bool
+      when:
+        - _gnosupervisor_up_tried | bool
+        - not _gnosupervisor_held_old | bool
 
     - name: Bring the node's container in line with its compose files
       ansible.builtin.command:
@@ -1880,7 +1885,9 @@
         chdir: "{{ _gnosupervisor_n.dir }}"
       register: _gnosupervisor_up
       changed_when: _gnosupervisor_up.stderr is search('Recreat|Creat|Start')
-      when: _gnosupervisor_up_tried | bool
+      when:
+        - _gnosupervisor_up_tried | bool
+        - not _gnosupervisor_held_old | bool
 
     # --- The supervisor must really run before anything depends on it ----------------
     # Prints: status restarts image args / "starting gnoland" lines plus
@@ -1952,6 +1959,7 @@
         - not ansible_check_mode
         - _gnosupervisor_was_running | bool
         - gnosupervisor_recreate | bool
+        - not _gnosupervisor_held_old | bool
 
     # A container that stopped, or restarted since the recreate, ends the wait
     # above at once (a crash loop): fail now, the rescue brings the previous
@@ -1969,22 +1977,63 @@
           Check docker compose logs {{ _gnosupervisor_n.service }}.
       when: _gnosupervisor_ready is not skipped
 
-    # A node under the operator's hold before the recreate must not start
-    # gnoland: the new supervisor ignored the hold (or it was lifted meanwhile).
-    - name: Refuse a held node whose supervisor started gnoland
-      ansible.builtin.assert:
-        that:
-          - _gnosupervisor_ready.stdout_lines[6] | int == 0
-        fail_msg: >-
-          {{ _gnosupervisor_n.dir }} {{ _gnosupervisor_n.service }}: the node was under the
-          operator's hold ({{ _gnosupervisor_n.data_dir }}/gnosupervisor.hold) before the
-          recreate, and the supervisor logged "starting gnoland" since. Check at once
-          that no other node signs with its key, then docker compose logs
-          {{ _gnosupervisor_n.service }}.
+    # A held node must not start gnoland. Read the hold again: set before the
+    # recreate, a supervisor that starts gnoland ignored it; set since, only
+    # an image without a v0.3.0 or later label ignores it (a newer one stops
+    # gnoland on its own); lifted since, gnoland may start. A supervisor that
+    # ignored the hold is stopped at once (gnoland with it): the rescue keeps
+    # the files and leaves the container stopped.
+    - name: Look for the operator's hold after the recreate
+      ansible.builtin.stat:
+        path: "{{ _gnosupervisor_n.data_dir }}/gnosupervisor.hold"
+        follow: false
+        get_checksum: false
+      register: _gnosupervisor_after_hold
       when:
         - _gnosupervisor_ready is not skipped
         - _gnosupervisor_up is changed
-        - _gnosupervisor_live_hold.stat.exists | default(false)
+
+    - name: Note whether the supervisor ignored the hold
+      ansible.builtin.set_fact:
+        _gnosupervisor_held_started: >-
+          {{ _gnosupervisor_after_hold is not skipped
+             and (_gnosupervisor_after_hold.stat.exists | default(true))
+             and _gnosupervisor_ready.stdout_lines[6] | int > 0
+             and ((_gnosupervisor_live_hold.stat.exists | default(false))
+                  or not (_gnosupervisor_image_version | default('') | regex_replace('^v', '')
+                          is version('0.3.0', '>=')
+                          if _gnosupervisor_image_version | default('') | regex_replace('^v', '')
+                             is match('^[0-9]+[.][0-9]+[.][0-9]+$') else false)) }}
+
+    - name: Stop a held node whose supervisor started gnoland
+      ansible.builtin.command:
+        argv: [docker, compose, stop, "{{ _gnosupervisor_n.service }}"]
+        chdir: "{{ _gnosupervisor_n.dir }}"
+      register: _gnosupervisor_held_stop
+      changed_when: true
+      failed_when: false
+      when: _gnosupervisor_held_started | bool
+
+    - name: Note that the held node was stopped
+      ansible.builtin.set_fact:
+        _gnosupervisor_held_stopped: "{{ _gnosupervisor_held_stop.rc | default(1) == 0 }}"
+      when: _gnosupervisor_held_started | bool
+
+    - name: Refuse a held node whose supervisor started gnoland
+      ansible.builtin.assert:
+        that:
+          - not _gnosupervisor_held_started | bool
+        fail_msg: >-
+          {{ _gnosupervisor_n.dir }} {{ _gnosupervisor_n.service }}: the node is under the
+          operator's hold ({{ _gnosupervisor_n.data_dir }}/gnosupervisor.hold) and the
+          supervisor logged "starting gnoland" since the recreate.
+          {{ 'The container is stopped (docker compose stop): leave it stopped while the hold is there.'
+             if _gnosupervisor_held_stopped | bool else
+             'STOPPING THE CONTAINER FAILED: stop it now (docker compose stop '
+             ~ _gnosupervisor_n.service ~ ').' }}
+          Check at once that no other node signs with its key, then docker compose
+          logs {{ _gnosupervisor_n.service }}.
+      when: _gnosupervisor_held_started | bool
 
     - name: Refuse a supervisor whose release check cannot run
       ansible.builtin.assert:
@@ -2009,7 +2058,8 @@
           container's first log lines rotated out, so "release check sandbox
           ready" could not be read. To confirm it, recreate the container
           (docker compose up -d --no-deps --force-recreate {{ _gnosupervisor_n.service }})
-          and run again.
+          and run again{{ ', but not while ' ~ _gnosupervisor_n.data_dir ~ '/gnosupervisor.hold exists'
+          ~ ' unless the image is v0.3.0 or later' if _gnosupervisor_live_hold.stat.exists | default(false) else '' }}.
       when:
         - _gnosupervisor_ready is not skipped
         - _gnosupervisor_ready.stdout_lines[2] | int == 0
@@ -2269,7 +2319,10 @@
           {{ _gnosupervisor_n.dir }} {{ _gnosupervisor_n.service }}:
           task "{{ ansible_failed_task.name | default('?') }}" failed
           ({{ ansible_failed_result.msg | default('', true) | truncate(200) }})
-          {{ ('(the new files and the container were kept as they are: the node is under the operator\'s'
+          {{ ((('(the new files were kept and the container stopped, since its supervisor started gnoland'
+               if _gnosupervisor_held_stopped | default(false) | bool
+               else '(the new files and the container were kept as they are')
+              ~ ': the node is under the operator\'s')
               ~ ' hold (' ~ _gnosupervisor_n.data_dir ~ '/gnosupervisor.hold), which the previous files may'
               ~ ' ignore; fix the cause, then run again; lift the hold only once no other node signs with its key)')
              if _gnosupervisor_rescue_keep | default(false) | bool
@@ -2396,4 +2449,6 @@
          'Not recreated (gnosupervisor_recreate: false): run docker compose up -d --no-deps '
          ~ _gnosupervisor_n.service ~ ' in ' ~ _gnosupervisor_n.dir ~ ', then the playbook again with recreate on.'
          ~ (' Before that, check that ' ~ _gnosupervisor_n.data_dir ~ '/gnosupervisor.hold does not exist:'
-            ~ ' the plain image ignores the operator\'s hold.' if _gnosupervisor_n.state == 'absent' else '') }}
+            ~ ' the plain image ignores the operator\'s hold.' if _gnosupervisor_n.state == 'absent'
+            else (' Not while ' ~ _gnosupervisor_n.data_dir ~ '/gnosupervisor.hold exists, unless '
+                  ~ _gnosupervisor_image_ref ~ ' is v0.3.0 or later: an older supervisor ignores the operator\'s hold.')) }}
