@@ -65,7 +65,8 @@ Per host (`gnosupervisor_enabled: true` and `gnosupervisor_nodes`):
    - after rendering the override, refuses a `docker-compose.yml` that widens
      the merged container (privileged, other capabilities, a host namespace,
      devices, `seccomp`/`apparmor` options, shared namespaces, `volumes_from`,
-     `sysctls` and the like, another `pids_limit`, `read_only` or user). gnoland
+     `sysctls`, `use_api_socket`, `post_start`/`pre_stop`, `configs`/`secrets`,
+     another `tmpfs` and the like, another `pids_limit`, `read_only` or user). gnoland
      runs as root, so the only read-write mounts allowed are the data dir and
      the release cache (and a validator's `signer_socket_dir`, the signer's
      socket dir, when set); read-only mounts must be files under the node's
@@ -107,13 +108,16 @@ Per host (`gnosupervisor_enabled: true` and `gnosupervisor_nodes`):
      failed the pin stays replaced). It brings the container back to them
      only if the run had brought it in line (`docker compose up`); a
      container the run never recreated keeps running the previous files, so
-     a refused `docker-compose.yml` is never applied by the rescue. A
+     a refused `docker-compose.yml` is never applied by the rescue. A new
+     ledger copy (none before) is removed only once no container mounts it:
+     the failed container keeps restarting until the rescue recreates it,
+     and Docker would make a dir of a missing bind source. A
      container that was not running stays not running. If the run was putting the autoheal units
      back, it retires them again once the container heals again, and says so
      when it cannot.
 4. For each node with `state: absent`: removes its block of the override (the
    file when no other block is left), recreates the container with its plain
-   image, then removes the ledger copy if no other block is left. A failure
+   image, then removes its ledger copy once no container mounts it. A failure
    puts the override and the ledger back, as above. It refuses
    during a switch or a restore, and, unless the node has
    `plain_image_confirmed: true`, when the supervisor's state file records a
@@ -155,7 +159,7 @@ Before it uses a release, the supervisor runs the downloaded `gnoland` once
   (`halt-not-ready`).
 
 The role refuses to replace a `docker-compose.override.yml` it did not write,
-or a `gnosupervisor-upgrades.json` that is not a regular file.
+or a `gnosupervisor-upgrades-<service>.json` that is not a regular file.
 
 ## Several nodes in one dir
 
@@ -182,13 +186,18 @@ resolved. In a shared dir, service names must read as strings in YAML (not
   last block. One block left stays in the several-node form until that
   node's next run writes it back in the single-node form (same settings, no
   recreate).
-- The ledger copy (`gnosupervisor-upgrades.json`) and `gnosupervisor.env` are
-  shared by the dir's nodes. The ledger pin is host-wide, so every node asks
-  for the same content; the copy goes with the last block. A new ledger
-  written during one node's run does not reach another node's running
-  container (the role replaces the file by a rename, and a single-file bind
-  mount keeps the file it was started with): that container is recreated by
-  its own node's run, whose ledger-sha256 label changed.
+- Each node has its own ledger copy, `gnosupervisor-upgrades-<service>.json`;
+  `gnosupervisor.env` is shared by the dir's nodes. Only a node's own run
+  writes its copy, and that run recreates its container when the copy
+  changes (the ledger-sha256 label changes). So a run of the sentry never
+  changes the file a validator's container mounts: a later Docker restart of
+  the validator (a crash, `on-failure`) reads the ledger it was admitted
+  with. A node's copy goes when the node is rolled back.
+- The copy the dir's nodes shared before (`gnosupervisor-upgrades.json`,
+  role versions before per-node copies) stays while a block names it. It is
+  removed by the first run after which no block names it and no container
+  mounts it. The first run after the upgrade recreates each supervised
+  container once (its ledger mount moves to its own copy).
 - Each node's run acts on its own service only (`docker compose up --no-deps
   <service>`).
 - A block is kept only for a service that `gnosupervisor_nodes` lists in the
@@ -196,9 +205,12 @@ resolved. In a shared dir, service names must read as strings in YAML (not
   written by hand, fails the run before any change: list the node again
   (`state: absent` rolls it back), or delete its block by hand (the file if
   no block is left) and run `docker compose up -d --no-deps <service>`.
-- While `gnosupervisor_nodes` lists a validator with `state: present`, the
-  role refuses to put the Ansible autoheal units back (heal going off on a
-  node they healed): roll the validator back first.
+- While a validator is supervised on the host, the role refuses to put the
+  Ansible autoheal units back (heal going off on a node they healed): roll
+  the validator back first. "Supervised" means `gnosupervisor_nodes` lists a
+  validator with `state: present`, or Docker has a container (running or
+  not) that runs the supervisor with `--role=validator`, whatever the
+  inventory says (see "Not supported yet").
 
 ## One healer per node
 
@@ -282,6 +294,7 @@ The full list, with comments, is in `defaults/main.yml`. Set them per host
 | `gnosupervisor_ledger_gno_commit` / `gnosupervisor_ledger_sha256` | required | pinned upgrade ledger; set both together |
 | `gnosupervisor_recreate` | `true` | run `docker compose up -d` for each node |
 | `gnosupervisor_allow_unguarded` | `false` | lifts the validator conditions; tests only (see "Not supported yet") |
+| `gnosupervisor_signer_network_peers` | `[tmkms, gnokms, otel-collector]` | services that may share a compose network with a validator whose tcp signer address is not loopback (see "Not supported yet") |
 | `gnosupervisor_pids_limit` | `512` | task limit of each supervised container (512 or more) |
 | `gnosupervisor_ready_timeout` | `300` | seconds to wait after a recreate for the supervisor to start gnoland |
 | `gnosupervisor_gnoland_args` | as the plain entrypoint | flags after `--` for `gnoland start` |
@@ -402,7 +415,58 @@ and nothing stops a change made on the host after the run.
   address (not empty, not `none`). None (a local key) or both is refused.
 - A signer on a unix socket (`unix:///<path>`) needs `signer_socket_dir`, and
   the merged compose config must bind it read-write exactly once, on the
-  socket's dir (`dirname <path>`). A `tcp://` signer needs no mount.
+  socket's dir (`dirname <path>`).
+- A `tcp://` signer needs no mount, but no service that could be a sentry
+  may reach it. A loopback address (a literal `127.x.x.x` or `::1`; a name
+  such as `localhost` is not one) stays in the validator's network
+  namespace: no other service may share it (`network_mode: service:`,
+  followed from service to service, or `container:`). Any other address
+  (`0.0.0.0`, an empty host, a service name, an IP) is reachable on the
+  validator's compose networks, and on the signer service's when the
+  address names a service (gnokms): no other service of the dir may share
+  one of them, compared by Docker network name, directly or through another
+  service's namespace, nor run with `network_mode: host`; the validator may
+  not use Docker's default bridge (`network_mode: bridge`), an external
+  network or one with a name of its own (not `<project>_<key>`: another
+  project could join it). The signer service is found by its service name,
+  `container_name`, `hostname`, network aliases or fixed address. Exempt: the services named in `gnosupervisor_signer_network_peers`
+  (default `tmkms`, `gnokms`, `otel-collector`), unless the inventory lists
+  them as nodes of the dir. Services under a compose profile count. Use, in
+  this order: a `unix://` socket; `127.0.0.1` with
+  the signer in the validator's network namespace; or a compose network of
+  the validator and its signer only, with the sentry on another network.
+  `compose/validator-alone/` with a remote tmkms (`TMKMS.md`) passes as it is
+  (no sentry in the dir). A namespace chain longer than 8 services is
+  refused. While the inventory lists another node on the host (any dir, any
+  role, `state: present`), the validator may neither publish the signer port
+  outside `127.0.0.1` nor run with `network_mode: host`: every container of
+  the host reaches those. Containers the inventory does not list stay
+  unseen: a sentry with `network_mode: host` also reaches the container IPs
+  of the validator's networks. Outside compose the role sees nothing: limit
+  a published signer port to the signer host (`ufw_tmkms_signer_ip`).
+- The snapshot and autoheal units are refused host-wide, at every node's run,
+  while a validator is supervised on the host (listed with `state: present`,
+  or a container that runs the supervisor as a validator, as Docker says):
+  a sentry's run does not put them back beside a validator either.
+  `roles/snapshotter` and `roles/autoheal` refuse such a host the other way
+  round, before any change (they read Docker the same way). The scripts
+  themselves have no such check: a unit installed by hand is not caught at
+  runtime.
+- Mounts of the merged config (validator or not): a read-only bind must
+  resolve (links followed) to a path under the node's dir, never `/`. No
+  mount may be on, in or around a path the supervisor or gnoland relies on
+  (`/gnoroot/gnoland-data`, `/cache`, `/etc/gnosupervisor`, `/usr`, `/bin`,
+  `/sbin`, `/lib*`, `/etc/ssl`, `/etc/passwd`, `/etc/group`, `/etc/hosts`,
+  `/etc/resolv.conf`, `/etc/nsswitch.conf`, `/etc/ld.so.preload`, `/proc`,
+  `/sys`, `/dev`, `/tmp`), besides the role's own mounts (data dir, cache,
+  ledger) and `genesis.json` in the data dir; the signer socket dir goes on
+  the socket's dir only. A read-only source may not sit in any data dir or
+  release cache, this node's included (gnoland writes there and could leave
+  a link that Docker follows at the next start), and a path with a control
+  character is refused. `configs`, `secrets`, `use_api_socket`,
+  `post_start`, `pre_stop`, `gpus`, `uts: host` and any `tmpfs` but the
+  override's `/tmp` are refused too. So a file under the dir cannot stand in
+  for `config/config.toml` or the ledger.
 
 The supervisor never restores a validator on its own either: heal alerts
 `heal-restore-proposed` and the operator decides.
@@ -440,8 +504,8 @@ per service, naming it: switching the sentry does not switch the validator.
 
 Set `state: absent` on the node and run the playbook again. The role removes the
 node's block of the override (the file with the last block), recreates the
-container with the image in `.env` (`IMAGES=`), removes the ledger copy if no
-other block is left, and puts the autoheal units back if it had retired them
+container with the image in `.env` (`IMAGES=`), removes the node's ledger copy
+once no container mounts it, and puts the autoheal units back if it had retired them
 (enabled if they were). With several nodes in one dir, the others keep
 running under the supervisor. `IMAGES=` in the dir's shared `.env` is the plain
 image of every service of the dir the supervisor does not run: set it for
@@ -470,11 +534,8 @@ switch or a restore.
   the override in the single-node form: reported as changed, no recreate.
 - `gnosupervisor.env` is shared by the nodes of a dir: its webhook reaches
   every supervised container of the dir.
-- A ledger pin change replaces the shared ledger copy. Another node's running
-  container keeps the old file until its own run recreates it, but a Docker
-  restart in between reads the new file. The ledger is append-only and
-  pinned by sha256: a container that reads a newer pinned copy after a
-  Docker restart sees a superset of its own ledger.
+- A ledger pin change reaches a node with its own run only (one copy per
+  node): until then a Docker restart of that node reads its old copy.
 - The role detects only the fixed unit and script names
   (`gno-snapshot.*`, `gno-autoheal-check.*`, `snapshot.sh`, `autoheal.sh`,
   `restore.sh`, `check-stuck.sh`): instantiated units and cron jobs are not

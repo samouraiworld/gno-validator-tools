@@ -11,6 +11,65 @@
       - snapshotter_chain_id | length > 0
     fail_msg: "snapshotter_chain_id must be set (must match the genesis chain id)."
 
+# roles/gnosupervisor admits a validator only where no snapshot or autoheal
+# unit exists on the host (no lock is shared yet with the supervisor). The
+# other way round: this role refuses a host where a container (running or
+# not) runs gnosupervisor as a validator. Read from Docker, not from an
+# inventory; only names leave the host (inspect holds env values).
+- name: Look for a validator supervised by gnosupervisor on this host
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_facts.python.executable | default(discovered_interpreter_python | default('/usr/bin/python3', true), true) }}"
+      - -I
+      - -c
+      - |
+        import json, os, re, shutil, subprocess, sys
+        if shutil.which("docker") is None:
+            # No CLI: fine only if no Docker daemon socket is there either.
+            for sock in ("/run/docker.sock", "/var/run/docker.sock"):
+                if os.path.exists(sock):
+                    sys.exit(sock + " exists but the docker CLI is not in PATH: cannot check the containers")
+            sys.exit(0)
+        ps = subprocess.run(["docker", "ps", "--all", "--quiet", "--no-trunc"], capture_output=True, text=True)
+        if ps.returncode != 0:
+            sys.exit("docker ps: " + ps.stderr.strip())
+        ids = ps.stdout.split()
+        if not ids:
+            sys.exit(0)
+        r = subprocess.run(["docker", "inspect", "--type", "container", "--"] + ids, capture_output=True, text=True)
+        other = [l for l in r.stderr.splitlines() if l.strip() and "no such" not in l.lower()]
+        if r.returncode != 0 and other:
+            sys.exit("docker inspect: " + " ".join(other))
+        for c in json.loads(r.stdout or "[]"):
+            args = list(c.get("Args") or [])
+            args = args[:args.index("--")] if "--" in args else args
+            role = ""
+            for i, a in enumerate(args):
+                m = re.match(r"--?role(?:=(.*))?$", a, re.I)
+                if m:
+                    role = m.group(1) if m.group(1) is not None else (args[i + 1] if i + 1 < len(args) else "")
+                    if role.strip().lower() == "validator":
+                        break
+            if os.path.basename(c.get("Path") or "") == "gnosupervisor" and role.strip().lower() == "validator":
+                labels = (c.get("Config") or {}).get("Labels") or {}
+                print(labels.get("com.docker.compose.project.working_dir", "?"),
+                      labels.get("com.docker.compose.service", "?"),
+                      (c.get("Name") or "?").lstrip("/"))
+  register: _snapshotter_supervised_validators
+  changed_when: false
+  check_mode: false
+
+- name: Refuse a host where gnosupervisor supervises a validator
+  ansible.builtin.assert:
+    that:
+      - _snapshotter_supervised_validators.stdout_lines | length == 0
+    fail_msg: >-
+      gnosupervisor supervises a validator on this host
+      ({{ _snapshotter_supervised_validators.stdout_lines | join('; ') }}): the snapshot units would act
+      on it without a lock (roles/gnosupervisor/README.md "Not supported yet").
+      Roll the validator back first (gnosupervisor state: absent), or keep
+      the snapshotter off this host.
+
 - name: Ensure snapshot dependencies are installed
   ansible.builtin.apt:
     name: [jq, zstd, curl, rclone]
@@ -35,7 +94,7 @@
   loop:
     - "{{ snapshotter_source_node_dir }}/genesis.json"
     - "{{ snapshotter_source_node_dir }}/config.toml"
-  register: _src_files
+  register: _snapshotter_src_files
 
 - name: Fail if genesis.json / config.toml missing on the source node dir
   ansible.builtin.fail:
@@ -43,7 +102,7 @@
       {{ item.item }} not found. Deploy the sentry first, or set
       snapshotter_source_node_dir to a node dir that has genesis.json + config.toml.
   when: not item.stat.exists
-  loop: "{{ _src_files.results }}"
+  loop: "{{ _snapshotter_src_files.results }}"
   loop_control:
     label: "{{ item.item }}"
 
@@ -99,7 +158,7 @@
   loop:
     - gno-snapshot.service
     - gno-snapshot.timer
-  notify: reload systemd
+  notify: Reload systemd
 
 # Deliberately NOT started/enabled here — see the debug message.
 - name: Snapshotter staged
