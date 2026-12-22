@@ -1056,7 +1056,9 @@
         fail_msg: >-
           The container is {{ _gnosupervisor_before.stdout | trim }}: the run
           never starts a stopped node. Start it (docker compose up -d --no-deps
-          {{ _gnosupervisor_n.service }}), then run again.
+          {{ _gnosupervisor_n.service }}), then run again; never while
+          {{ _gnosupervisor_n.data_dir }}/gnosupervisor.hold exists, unless its image is
+          v0.3.0 or later (an older supervisor ignores the operator's hold).
       when:
         - _gnosupervisor_n.state == 'present'
         - not ansible_check_mode
@@ -1727,15 +1729,15 @@
              or _gnosupervisor_override_merged is changed
              or _gnosupervisor_override_removed is changed
              or _gnosupervisor_override_pruned is changed
-             or _gnosupervisor_ledger_result is changed
-             or _gnosupervisor_webhook_stale | bool }}
+             or _gnosupervisor_ledger_result is changed }}
 
     - name: Decide whether to bring the container in line
       ansible.builtin.set_fact:
         _gnosupervisor_up_tried: >-
           {{ gnosupervisor_recreate | bool and not ansible_check_mode
              and (_gnosupervisor_was_running | bool
-                  or _gnosupervisor_files_changed | bool) }}
+                  or _gnosupervisor_files_changed | bool
+                  or _gnosupervisor_webhook_stale | bool) }}
 
     # A recreate stops the supervisor: never in the middle of a switch or a
     # restore. Read last, just before the recreate; a switch or a restore
@@ -1801,15 +1803,16 @@
     # since the start of the run). Only a supervisor of v0.3.0 or later reads
     # it: the plain image (a rollback, whatever the override held) and an
     # older supervisor image would start gnoland. Read with
-    # gnosupervisor_recreate false too: files written for an image that
-    # ignores the hold would start gnoland at the next compose up.
+    # gnosupervisor_recreate false and in check mode too: files written for
+    # an image that ignores the hold would start gnoland at the next compose
+    # up, and a dry run shows the refusal.
     - name: Look for the operator's hold before the recreate
       ansible.builtin.stat:
         path: "{{ _gnosupervisor_n.data_dir }}/gnosupervisor.hold"
         follow: false
         get_checksum: false
       register: _gnosupervisor_live_hold
-      when: not ansible_check_mode
+      check_mode: false
 
     - name: Refuse a rollback of a node under the operator's hold
       ansible.builtin.assert:
@@ -1860,12 +1863,28 @@
         msg: >-
           WARNING: {{ _gnosupervisor_n.dir }} {{ _gnosupervisor_n.service }} is under
           the operator's hold and {{ _gnosupervisor_image_ref }} has no v0.3.0 or
-          later label: compose up was not run and the container was not checked.
-          Never run docker compose up for it while the hold is there; use a
-          v0.3.0 or later image, or lift the hold, then run again.
+          later label: compose up was not run{{ ' (the new webhook URL file is not in use)'
+          if _gnosupervisor_webhook_stale | bool else '' }}, and only the absence of a
+          gnoland process was checked. Never run docker compose up for it while the
+          hold is there; use a v0.3.0 or later image, or lift the hold, then run again.
       when:
         - _gnosupervisor_held_old | bool
         - _gnosupervisor_up_tried | bool
+
+    # The container left as it is may run a supervisor that ignores the hold
+    # and gnoland with it: contained below like a recreate that started
+    # gnoland. A failed look counts as a gnoland process.
+    - name: Look for a gnoland process in the held node's container
+      ansible.builtin.shell:
+        cmd: >-
+          p=$(docker compose top {{ _gnosupervisor_n.service | quote }}) || { echo unknown; exit 0; };
+          if grep -q 'gnoland start' <<<"$p"; then echo running; else echo none; fi
+        chdir: "{{ _gnosupervisor_n.dir }}"
+        executable: /bin/bash
+      register: _gnosupervisor_held_top
+      changed_when: false
+      check_mode: false
+      when: _gnosupervisor_held_old | bool
 
     # From here the container may run the new files (compose up started).
     - name: Note that the container is brought in line
@@ -1981,8 +2000,11 @@
     # recreate, a supervisor that starts gnoland ignored it; set since, only
     # an image without a v0.3.0 or later label ignores it (a newer one stops
     # gnoland on its own); lifted since, gnoland may start. A supervisor that
-    # ignored the hold is stopped at once (gnoland with it): the rescue keeps
-    # the files and leaves the container stopped.
+    # ignored the hold is killed at once (gnoland with it, no grace period)
+    # after its restart policy is set to no: a plain stop or kill with
+    # on-failure would come back at the next start of dockerd. The rescue
+    # keeps the files and leaves the container stopped, and the paused
+    # timers stay stopped.
     - name: Look for the operator's hold after the recreate
       ansible.builtin.stat:
         path: "{{ _gnosupervisor_n.data_dir }}/gnosupervisor.hold"
@@ -1996,19 +2018,26 @@
     - name: Note whether the supervisor ignored the hold
       ansible.builtin.set_fact:
         _gnosupervisor_held_started: >-
-          {{ _gnosupervisor_after_hold is not skipped
-             and (_gnosupervisor_after_hold.stat.exists | default(true))
-             and _gnosupervisor_ready.stdout_lines[6] | int > 0
-             and ((_gnosupervisor_live_hold.stat.exists | default(false))
-                  or not (_gnosupervisor_image_version | default('') | regex_replace('^v', '')
-                          is version('0.3.0', '>=')
-                          if _gnosupervisor_image_version | default('') | regex_replace('^v', '')
-                             is match('^[0-9]+[.][0-9]+[.][0-9]+$') else false)) }}
+          {{ (_gnosupervisor_after_hold is not skipped
+              and (_gnosupervisor_after_hold.stat.exists | default(true))
+              and _gnosupervisor_ready.stdout_lines[6] | int > 0
+              and ((_gnosupervisor_live_hold.stat.exists | default(false))
+                   or not (_gnosupervisor_image_version | default('') | regex_replace('^v', '')
+                           is version('0.3.0', '>=')
+                           if _gnosupervisor_image_version | default('') | regex_replace('^v', '')
+                              is match('^[0-9]+[.][0-9]+[.][0-9]+$') else false)))
+             or (_gnosupervisor_held_old | bool and not ansible_check_mode
+                 and _gnosupervisor_held_top.stdout | default('unknown') | trim != 'none') }}
 
-    - name: Stop a held node whose supervisor started gnoland
-      ansible.builtin.command:
-        argv: [docker, compose, stop, "{{ _gnosupervisor_n.service }}"]
+    - name: Kill a held node whose supervisor started gnoland
+      ansible.builtin.shell:
+        cmd: >-
+          id=$(docker compose ps --all --quiet {{ _gnosupervisor_n.service | quote }}) && [ -n "$id" ] &&
+          docker update --restart=no "$id" >/dev/null &&
+          { docker kill "$id" >/dev/null 2>&1 || true; } &&
+          [ "$(docker inspect --format '{{ '{{' }}.State.Running{{ '}}' }} {{ '{{' }}.HostConfig.RestartPolicy.Name{{ '}}' }}' "$id")" = "false no" ]
         chdir: "{{ _gnosupervisor_n.dir }}"
+        executable: /bin/bash
       register: _gnosupervisor_held_stop
       changed_when: true
       failed_when: false
@@ -2026,11 +2055,11 @@
         fail_msg: >-
           {{ _gnosupervisor_n.dir }} {{ _gnosupervisor_n.service }}: the node is under the
           operator's hold ({{ _gnosupervisor_n.data_dir }}/gnosupervisor.hold) and the
-          supervisor logged "starting gnoland" since the recreate.
-          {{ 'The container is stopped (docker compose stop): leave it stopped while the hold is there.'
+          supervisor {{ 'logged "starting gnoland" since the recreate'
+          if _gnosupervisor_held_top is skipped else 'runs gnoland (or docker compose top failed)' }}.
+          {{ 'The container was killed and its restart policy set to no: never start it while the hold is there.'
              if _gnosupervisor_held_stopped | bool else
-             'STOPPING THE CONTAINER FAILED: stop it now (docker compose stop '
-             ~ _gnosupervisor_n.service ~ ').' }}
+             'KILLING THE CONTAINER FAILED: run now docker update --restart=no, then docker kill, on its container.' }}
           Check at once that no other node signs with its key, then docker compose
           logs {{ _gnosupervisor_n.service }}.
       when: _gnosupervisor_held_started | bool
@@ -2319,7 +2348,10 @@
           {{ _gnosupervisor_n.dir }} {{ _gnosupervisor_n.service }}:
           task "{{ ansible_failed_task.name | default('?') }}" failed
           ({{ ansible_failed_result.msg | default('', true) | truncate(200) }})
-          {{ ((('(the new files were kept and the container stopped, since its supervisor started gnoland'
+          {{ ('(GNOLAND MAY RUN UNDER THE OPERATOR\'S HOLD: the container could not be killed; run docker update'
+              ~ ' --restart=no, then docker kill, on it now, and check that no other node signs with its key)')
+             if (_gnosupervisor_held_started | default(false) | bool and not _gnosupervisor_held_stopped | default(false) | bool)
+             else ((('(the new files were kept and the container killed, restart policy no, since its supervisor ran gnoland'
                if _gnosupervisor_held_stopped | default(false) | bool
                else '(the new files and the container were kept as they are')
               ~ ': the node is under the operator\'s')
@@ -2365,7 +2397,10 @@
         name: "{{ item }}"
         state: started
       loop: "{{ _gnosupervisor_paused }}"
-      when: not (item == 'gno-autoheal-check.timer' and _gnosupervisor_turned_off | bool)
+      # Not after a held node was contained: a timer could start it again.
+      when:
+        - not (item == 'gno-autoheal-check.timer' and _gnosupervisor_turned_off | bool)
+        - not _gnosupervisor_held_started | default(false) | bool
       changed_when: false
 
     - name: Forget the paused timers

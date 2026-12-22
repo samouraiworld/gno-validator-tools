@@ -585,8 +585,12 @@ switch or a restore.
     gnoland). The run says the container was left as it is and not checked;
   - a node held after the recreate whose supervisor logs `starting gnoland`
     (held before the recreate, or held since on an image without a v0.3.0
-    or later label) is stopped at once (`docker compose stop`) and the run
-    fails; the rescue keeps the files and leaves the container stopped;
+    or later label) is killed at once after its restart policy is set to
+    `no` (a stop or a kill alone comes back at the next start of dockerd),
+    and the run fails; the rescue keeps the files, leaves the container
+    stopped and the paused timers off. A held node whose container is left
+    as it is (see above) and runs a gnoland process, or whose process list
+    cannot be read, is killed the same way;
   - a run that fails once compose up started on a node that is now held
     keeps the new files, the new ledger copy and the container (the previous
     ones may ignore the hold), and says so. A run refused before compose up

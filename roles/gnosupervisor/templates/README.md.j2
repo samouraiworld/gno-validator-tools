@@ -204,7 +204,9 @@ gnoland.
 {% else %}
 `gnosupervisor_recreate` is off on this host: the run recreates nothing.
 Recreate each node by hand, one at a time, in this order:
-`docker compose up -d --no-deps <service>`.
+`docker compose up -d --no-deps <service>`; never a node under the
+operator's hold (`gnosupervisor.hold` in its data dir) unless its image is
+v0.3.0 or later: an older supervisor ignores the hold.
 {% endif %}
 Each recreate is a gnoland restart: the node is down while it loads its
 store, which takes minutes on a large chain.
@@ -300,6 +302,9 @@ back, and its node starts unless it is under the operator's hold. The plain
 containers of this dir{{ ' (the signer included)' if validators | length > 0 else '' }} follow their own restart policy and may stay
 stopped. After every reboot, look, then start by name each service that ran
 before it ({{ 'the signer first, if it is stopped' if validators | length > 0 else 'if it is stopped' }}).
+Never start a node whose container the role killed under the operator's hold
+(a run failed and said so; its restart policy is `no`): its supervisor
+ignores the hold.
 
 ```bash
 docker compose ps -a
