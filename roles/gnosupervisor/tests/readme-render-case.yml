@@ -15,6 +15,7 @@
     gnosupervisor_override_marker: "{{ _gnosupervisor_t_vars.gnosupervisor_override_marker }}"
     gnosupervisor_nodes: "{{ _gnosupervisor_t_case.nodes }}"
     gnosupervisor_image: "{{ _gnosupervisor_t_case.image | default('') }}"
+    gnosupervisor_webhook_url: "{{ _gnosupervisor_t_case.webhook | default('') }}"
     gnosupervisor_ledger_gno_commit: "{{ _gnosupervisor_t_ledger_commit }}"
     gnosupervisor_ledger_sha256: "{{ _gnosupervisor_t_ledger_sha256 }}"
     _gnosupervisor_readme_dir: "{{ _gnosupervisor_t_case.dir }}"

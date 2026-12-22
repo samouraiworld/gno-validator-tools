@@ -27,12 +27,12 @@ Per host (`gnosupervisor_enabled: true` and `gnosupervisor_nodes`):
    `compose/validator-sentry-tmkms/`): each `dir` and `service` pair once,
    each data dir once (set `data_dir`: the default `<dir>/gnoland-data` would
    be shared), each `metrics_bind` once.
-1. Builds the supervisor image on the host from a pinned commit
-   (`gnosupervisor_version`, `deploy/Dockerfile`), with the tag
-   `gnosupervisor:<commit>`. If the tag already exists with the same
-   revision label, the build is skipped. No supervisor image is published
-   yet. To use a published image instead, set `gnosupervisor_image` to
-   `name@sha256:<digest>`.
+1. Pulls the published supervisor image, pinned by digest
+   (`gnosupervisor_image`, by default gno-node-supervisor v0.3.0). With
+   `gnosupervisor_image` set to `""`, it builds one on the host instead from a
+   pinned commit (`gnosupervisor_version`, `deploy/Dockerfile`), with the tag
+   `gnosupervisor:<commit>`; if the tag already exists with the same revision
+   label, the build is skipped.
 2. Pauses the host's snapshot and autoheal timers while it changes a node,
    refuses to act while a snapshot or an autoheal run is in progress, and
    starts the paused timers again at the end, even after a failure. The paused
@@ -74,7 +74,9 @@ Per host (`gnosupervisor_enabled: true` and `gnosupervisor_nodes`):
      or the dir that holds it (the signer's own dir, unless it is a deploy
      dir);
    - downloads the upgrade ledger from a pinned gno commit and checks its sha256;
-   - creates `gnosupervisor.env` (mode 0600, empty) if it is missing;
+   - creates `gnosupervisor.env` (mode 0600, empty) if it is missing, and,
+     with `gnosupervisor_webhook_url` set, writes the node's webhook URL file
+     (see "Alert webhook");
    - renders its block of the override (the file holds one block per
      supervised service of the dir; the node's run rewrites its own block
      and writes the others as it finds them in the file; see "Several nodes
@@ -270,7 +272,9 @@ autoheal units as they are, and refuses `heal: true` and `state: absent`.
 Each dir with a supervised node gets `<dir>/README.md` (root, mode 0644),
 written at the end of every run from the dir's `gnosupervisor_nodes` entries:
 what runs there, the commands at a voted halt in update order (validator
-last), a rolling patch (ledger pin bump), rollback, after a reboot. It holds no
+last), a rolling patch (ledger pin bump), taking a node out with the
+operator's hold (validator failover, planned removal), rollback, after a
+reboot, the alerts and metrics to watch, and its limits. It holds no
 secret. No handler and no compose file refers to it: a run where only the
 README changes recreates no container. The role refuses to run while a
 `<dir>/README.md` it did not write (no marker on its first line) sits in a dir
@@ -289,8 +293,9 @@ The full list, with comments, is in `defaults/main.yml`. Set them per host
 | --- | --- | --- |
 | `gnosupervisor_enabled` | `false` | opt-in per host |
 | `gnosupervisor_nodes` | `[]` | one entry per gnoland instance (below) |
-| `gnosupervisor_version` | `05ef5342…` | gno-node-supervisor commit the image is built from (05ef534 or later: release check sandbox) |
-| `gnosupervisor_image` | `""` | published image `name@sha256:…` instead of a local build |
+| `gnosupervisor_image` | v0.3.0 `ghcr.io/samouraiworld/gno-node-supervisor@sha256:ee9b4238…` | published image `name@sha256:…`; `""`: build on the host |
+| `gnosupervisor_version` | `bf515f4a…` (v0.3.0) | build fallback only: gno-node-supervisor commit the image is built from when `gnosupervisor_image` is `""` |
+| `gnosupervisor_webhook_url` | `""` | alert webhook URL, from Ansible Vault; `""`: `gnosupervisor.env` (see "Alert webhook") |
 | `gnosupervisor_ledger_gno_commit` / `gnosupervisor_ledger_sha256` | required | pinned upgrade ledger; set both together |
 | `gnosupervisor_recreate` | `true` | run `docker compose up -d` for each node |
 | `gnosupervisor_allow_unguarded` | `false` | lifts the validator conditions; tests only (see "Not supported yet") |
@@ -324,9 +329,33 @@ Keys of a `gnosupervisor_nodes` entry:
 | `extra_args` | `[]` | more `gnosupervisor run` flags, each `--name=value`, only `--platform`, `--registry`, `--max-restarts`, `--poll-interval`, `--halt-confirm-after`, `--restore-after`, `--max-restores-per-day`, `--restore-confirm-after`, `--backups-keep`, `--min-free-after-restore`, `--continue-after-halt`, `--max-plausible-gap`, `--max-restore-regression`, `--snapshot-expand-ratio` (not `--stop-timeout`: `stop_grace_period` is 75 s) |
 | `plain_image_confirmed` | `false` | `state: absent` after a live switch, with a pending halt or an operator stop: `.env` `IMAGES=` is the release the node must run |
 
-The webhook URL for alerts is never set in the repository. Fill
-`GNOSUPERVISOR_WEBHOOK_URL=` in `<dir>/gnosupervisor.env` on the host (mode 0600).
-Then recreate the container: `docker compose up -d --no-deps <service>`.
+## Alert webhook
+
+The supervisor posts its alerts to one webhook URL, which carries a token.
+It is never in the repository in plain text. Two forms, one per host:
+
+- `gnosupervisor_webhook_url: ""` (the default): fill
+  `GNOSUPERVISOR_WEBHOOK_URL=` in `<dir>/gnosupervisor.env` on the host (mode
+  0600, shared by the dir's nodes), then recreate each node: `docker compose
+  up -d --no-deps <service>`. The supervisor removes the variable before it
+  starts gnoland, so gnoland cannot read the URL; `docker inspect` shows it.
+- `gnosupervisor_webhook_url` set, encrypted with Ansible Vault
+  (`ansible-vault encrypt_string`) in the host's vars: the role writes
+  `<dir>/gnosupervisor-webhook-url-<service>` (one line, root, mode 0600, no
+  task logs it), mounts it read-only at `/etc/gnosupervisor/webhook-url` and
+  passes `--webhook-url-file`. The override sets `GNOSUPERVISOR_WEBHOOK_URL`
+  empty over `gnosupervisor.env` (the supervisor refuses both). A changed
+  URL recreates the node. Once every node of the host ran without error,
+  the role removes the `GNOSUPERVISOR_WEBHOOK_URL=` line from each dir's
+  `gnosupervisor.env` (not with `gnosupervisor_recreate: false`). The URL is
+  then out of `docker inspect`, but gnoland, which runs as root like the
+  supervisor, can read the file.
+
+Moving a host to the file form takes one run (one recreate of each node). To
+go back, fill `gnosupervisor.env` first, then set the variable to `""`: the
+run recreates each node with the variable form and removes the files once no
+container mounts them. A rolled-back node (`state: absent`) loses its file
+the same way.
 
 Example host_vars for a sentry host, phase 1:
 
@@ -533,7 +562,17 @@ switch or a restore.
 - After one node of a dir is removed, the remaining node's next run rewrites
   the override in the single-node form: reported as changed, no recreate.
 - `gnosupervisor.env` is shared by the nodes of a dir: its webhook reaches
-  every supervised container of the dir.
+  every supervised container of the dir. With `gnosupervisor_webhook_url`
+  set, gnoland can read the node's webhook URL file (it runs as root, the
+  supervisor's user); the URL is also on the Ansible controller (vault).
+- `--approved-releases` (gno-node-supervisor v0.3.0) is off: the role has no
+  variable for it. A live halt switches to any release the policy accepts.
+- The operator's hold (`gnosupervisor hold`) is not lifted by a run. A
+  recreate of a held node waits for the `operator-hold` alert instead of
+  `starting gnoland`. A rollback (`state: absent`) of a held node is refused,
+  before any change and again just before the recreate: the plain image
+  ignores the hold and would start gnoland. A hold set in the seconds
+  between that check and the recreate is not caught.
 - A ledger pin change reaches a node with its own run only (one copy per
   node): until then a Docker restart of that node reads its old copy.
 - The role detects only the fixed unit and script names
@@ -575,21 +614,27 @@ switch or a restore.
 - An admin command that checks a release (`gnosupervisor init`, run with
   `docker compose run`) defaults to `--version-check-user=61000:61000`: pass
   the node's own `version_check_user`.
-- After a host reboot or a restart of dockerd, the supervised node stays
-  stopped: Docker stops the container with SIGTERM, the supervisor stops
-  gnoland and exits 0, and `on-failure` does not restart a container that
-  exited 0. The plain containers (`restart: on-failure`, gnoland also exits 0)
-  behave the same way. Start it by hand after a reboot
-  (`docker compose up -d --no-deps <service>`), or watch for it.
+- After a host reboot or a restart of dockerd, Docker starts the supervised
+  container again: on SIGTERM the supervisor stops gnoland and exits with
+  code 143 (130 on SIGINT; v0.2.1 and older exited 0), and `on-failure` restarts a
+  container that exited non-zero. Exit 143 is expected, not a crash. So
+  `docker compose stop` keeps a supervised node stopped only until the next
+  reboot: use the operator's hold (operator README, "Take a node out") or
+  `docker compose down`. The plain containers (gnoland exits 0, the signer
+  per its own policy) may stay stopped: start them by hand
+  (`docker compose up -d --no-deps <service>`), the signer first.
 
 - While the override is in place, the plain entrypoint does not run. Changes to
   `.env` (peers, moniker) do not reach `config.toml`. Edit
   `gnoland-data/config/config.toml`, or roll back, change, and apply again.
   A changed `.env` still changes the compose config: the next run recreates
   (restarts) the supervised container.
-- No supervisor image is published, so the role builds one on the host. The
-  build takes a few minutes and needs network access to GitHub and the image
-  registries.
+- The role pulls the image by digest; it does not verify its signature
+  (cosign). The build fallback takes a few minutes and needs network access
+  to GitHub and the image registries.
+- The first run of this version on a host that ran a built image (or an
+  older digest) recreates every supervised container once: a gnoland
+  restart per node, as at a rolling patch.
 - `restart: on-failure:5` (as gno-node-supervisor's `deploy/compose.yml`): after
   5 failed restarts the container stays stopped, also on a sentry whose autoheal
   units are retired. Watch for a stopped container whose exit code is not 3.

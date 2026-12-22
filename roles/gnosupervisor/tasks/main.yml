@@ -1,8 +1,9 @@
 ---
 # tasks file for roles/gnosupervisor — run the nodes listed in
 # gnosupervisor_nodes under gnosupervisor, through a compose override file.
-# No secret is rendered: the webhook URL goes in <dir>/gnosupervisor.env,
-# filled by hand on the host.
+# The only secret is the alert webhook URL: filled by hand in
+# <dir>/gnosupervisor.env, or, with gnosupervisor_webhook_url set, written by
+# the role to one file per node (never logged).
 
 - name: Work out each node's release check uid:gid, key and data dir
   ansible.builtin.set_fact:
@@ -231,12 +232,27 @@
       one dir ({{ _gnosupervisor_dirs }} resolve to {{ _gnosupervisor_real_dirs }}).
       Give each node its own paths and each dir one spelling.
 
+# The URL carries a token: no task that reads it logs it, and the check
+# names no value.
+- name: Assert the webhook URL
+  ansible.builtin.assert:
+    that:
+      - gnosupervisor_webhook_url | length == 0
+        or (gnosupervisor_webhook_url is match('^https?://[^\\s]+$')
+            and gnosupervisor_webhook_url | length <= 8192)
+    fail_msg: >-
+      gnosupervisor_webhook_url must be empty or one http(s) URL on one line,
+      8 KiB at most, without blanks (the value is not shown).
+    quiet: true
+  no_log: true
+
 - name: Set the supervisor image reference
   ansible.builtin.set_fact:
     _gnosupervisor_image_ref: >-
       {{ gnosupervisor_image if gnosupervisor_image | length > 0
          else 'gnosupervisor:' ~ gnosupervisor_version }}
     _gnosupervisor_build: "{{ gnosupervisor_image | length == 0 }}"
+    _gnosupervisor_webhook_on: "{{ gnosupervisor_webhook_url | length > 0 }}"
     _gnosupervisor_any_present: >-
       {{ gnosupervisor_nodes | rejectattr('state', 'defined') | list | length > 0
          or gnosupervisor_nodes | selectattr('state', 'defined')
@@ -408,6 +424,25 @@
     loop_var: gnosupervisor_node
     index_var: _gnosupervisor_node_index
     label: "{{ gnosupervisor_node.dir | default('?') }} {{ gnosupervisor_node.service | default('?') }}"
+
+# --- Webhook URL out of gnosupervisor.env ------------------------------------------
+# With gnosupervisor_webhook_url set, every supervised container of a dir now
+# reads the URL from its own file (the override sets GNOSUPERVISOR_WEBHOOK_URL
+# empty over gnosupervisor.env), so the copy in gnosupervisor.env goes: one
+# place for the secret. Only once every node ran without error (a failed node
+# stops the play before this, and its rescue may bring back a block that reads
+# the variable), and only when the role recreated the containers: with
+# gnosupervisor_recreate false a container may still run with the variable.
+- name: Remove the webhook URL from gnosupervisor.env (the role's file holds it)
+  ansible.builtin.lineinfile:
+    path: "{{ item }}/gnosupervisor.env"
+    regexp: '^\s*(export\s+)?GNOSUPERVISOR_WEBHOOK_URL\s*='
+    state: absent
+  loop: "{{ _gnosupervisor_readme_dirs }}"
+  when:
+    - _gnosupervisor_webhook_on | bool
+    - gnosupervisor_recreate | bool
+  no_log: true
 
 # --- Operator README ---------------------------------------------------------------
 # Written after every node is in line, from the inventory only. No handler and

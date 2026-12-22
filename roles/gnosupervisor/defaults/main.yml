@@ -11,19 +11,33 @@
 gnosupervisor_enabled: false
 
 # --- Supervisor image ------------------------------------------------------
-# No image of the supervisor is published yet: by default the role builds one
-# on the host from this commit of gno-node-supervisor (deploy/Dockerfile, whose
-# base images are pinned by digest), tagged gnosupervisor:<commit>. Pin a full
-# 40-character commit, never a branch. 05ef534 runs the release check (the
-# downloaded gnoland's `version`) in a sandbox as a dedicated user: the role
-# gives the container CAP_SETUID/CAP_SETGID for it and waits for the line
-# "release check sandbox ready". Keep both when you switch to a published image.
-gnosupervisor_version: "05ef5342e1cf39285c7cddc560b8fd81b0a625a4"
+# The published image of gno-node-supervisor v0.3.0 (commit bf515f4), pinned
+# by digest: the role pulls it and builds nothing. Its labels
+# org.opencontainers.image.version and .revision name the release and the
+# commit (the binary has no --version). The release check (the downloaded
+# gnoland's `version`) runs in a sandbox as a dedicated user: the role gives
+# the container CAP_SETUID/CAP_SETGID for it and waits for the line "release
+# check sandbox ready". Keep both with any other image.
+gnosupervisor_image: "ghcr.io/samouraiworld/gno-node-supervisor@sha256:ee9b423886d331bb97248c053684385537ad91e754024cef5d5e2437dcf4516d"
+# Build fallback only, with gnosupervisor_image set to "": the role builds an
+# image on the host from this commit of gno-node-supervisor (deploy/Dockerfile,
+# whose base images are pinned by digest), tagged gnosupervisor:<commit>. Pin a
+# full 40-character commit, never a branch. bf515f4 is v0.3.0, the commit of
+# the image above.
+gnosupervisor_version: "bf515f4ae7a0a794a907fbb9c5a13c513f14e1ed"
 gnosupervisor_repo_url: "https://github.com/samouraiworld/gno-node-supervisor.git"
 gnosupervisor_src_dir: "/opt/gno-node-supervisor"
-# A published image instead of a local build: name@sha256:<digest> (a digest
-# is required). Empty: build from gnosupervisor_version.
-gnosupervisor_image: ""
+
+# --- Alert webhook -----------------------------------------------------------
+# Empty (the default): the webhook URL is read from GNOSUPERVISOR_WEBHOOK_URL
+# in <dir>/gnosupervisor.env, filled by hand on the host (mode 0600).
+# Set (an http(s) URL, from Ansible Vault, never in plain text): the role writes
+# it to <dir>/gnosupervisor-webhook-url-<service> (root, mode 0600, never
+# logged), passes --webhook-url-file, and removes the URL from
+# gnosupervisor.env once every node of the dir runs with the file. gnoland
+# runs as the supervisor's user (root here), so it can read that file; the
+# variable form hides the URL from gnoland. See README.md, "Alert webhook".
+gnosupervisor_webhook_url: ""
 
 # --- Upgrade ledger --------------------------------------------------------
 # The chain's upgrades.json, from a pinned gno commit and checked by sha256.
@@ -170,7 +184,7 @@ gnosupervisor_node_defaults:
   signer_socket_dir: ""
   plain_image_confirmed: false
   # Alert settings (see gno-node-supervisor docs/heal.md). The webhook URL is
-  # never set here: it goes in <dir>/gnosupervisor.env on the host (mode 0600).
+  # never set here: gnosupervisor_webhook_url above, or <dir>/gnosupervisor.env.
   stuck_after: "10m"
   max_restarts_per_hour: 3
   missed_blocks_alert: 20

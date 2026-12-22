@@ -74,10 +74,22 @@ docker compose logs {{ s }} | grep -E '"msg":"starting gnoland"|"alert"' | tail 
 
   `"starting gnoland"` names the release (`version`) at each start.
 
+{% if gnosupervisor_webhook_url | length > 0 %}
+- Alerts go to the webhook in `gnosupervisor-webhook-url-<service>` (one file
+  per node, root, mode 0600), written by the role from the inventory
+  (`gnosupervisor_webhook_url`). Change the URL there, never here: the run
+  recreates each node whose file changed. gnoland can read that file (it runs
+  as the supervisor's user).
+- Files written by the role, never edited by hand: `docker-compose.override.yml`,
+  `gnosupervisor-upgrades-<service>.json`, `gnosupervisor-webhook-url-<service>`,
+  this `README.md`.
+{% else %}
 - Alerts go to the webhook in `gnosupervisor.env` (`GNOSUPERVISOR_WEBHOOK_URL=`,
-  filled by hand, mode 0600), shared by every node of this dir.
+  filled by hand, mode 0600), shared by every node of this dir. After a change,
+  recreate each node: `docker compose up -d --no-deps <service>`.
 - Files written by the role, never edited by hand: `docker-compose.override.yml`,
   `gnosupervisor-upgrades-<service>.json`, this `README.md`.
+{% endif %}
 
 ## Update at a voted halt
 {% set pns = namespace(prepared=[], auto=[]) %}
@@ -219,13 +231,59 @@ container is stopped with `docker compose stop <service>`, which stops the
 node), then set `plain_image_confirmed: true` on the node. It always refuses
 during a switch or a restore. Full rules: roles/gnosupervisor/README.md, "Rollback to the plain setup".
 
+## Take a node out (maintenance{{ ', failover' if validators | length > 0 else '' }})
+
+Set the operator's hold: the supervisor stops gnoland and keeps it stopped,
+after a restart of the container, of Docker or of the host too. The
+supervisor itself keeps running and alerts `operator-hold` (no
+`validator-down` meanwhile).
+{% for n in nodes %}
+
+```bash
+docker compose exec {{ n.service }} gnosupervisor hold --data-dir=/gnoroot/gnoland-data --reason=maintenance
+docker compose logs {{ n.service }} | grep '"alert":"operator-hold"' | tail -n 1   # wait for this line
+{% if n.metrics_bind | length > 0 %}
+curl -s http://{{ n.metrics_bind }}/metrics | grep 'gnosupervisor_state{state="held"}'   # 1
+{% endif %}
+docker compose exec {{ n.service }} gnosupervisor unhold --data-dir=/gnoroot/gnoland-data   # back: gnoland starts again
+```
+{% endfor %}
+
+Never use `docker compose stop` for this: the supervisor exits with code 143
+on SIGTERM, so Docker starts it again after a reboot or a restart of dockerd.
+`hold` on a held node keeps the hold; `unhold` exits 1 when no hold is set.
+{% if validators | length > 0 %}
+
+Validator failover: hold `{{ validators | map(attribute='service') | join('`, `') }}` here first, wait for the
+`operator-hold` alert{{ ' (or `gnosupervisor_state{state="held"}` at 1)' if validators | selectattr('metrics_bind', 'ne', '') | list | length > 0 else '' }}, not only for
+the node to stop signing, and only then start the other node with the key.
+The hold fences this supervisor only: a copy of the data dir, another host or
+a gnoland started outside the supervisor do not read it. To come back, stop
+the other node first, then `unhold` here. A rollback to the plain setup is
+refused while the hold is set (the plain image ignores it).
+
+A planned removal from the validator set (a re-key): before it, tell the
+supervisor, so that `validator-not-in-set` is only logged until then (at most
+30 days ahead; `planned-removal-set` confirms it, `planned-removal-expired`
+says the time came with the key still out):
+
+```bash
+{% for n in validators %}
+docker compose exec {{ n.service }} gnosupervisor plan-removal --data-dir=/gnoroot/gnoland-data --until=48h --reason=re-key
+docker compose exec {{ n.service }} gnosupervisor plan-removal --data-dir=/gnoroot/gnoland-data --cancel   # once the key is back
+{% endfor %}
+```
+{% endif %}
+
 ## After a reboot or a Docker restart
 
-Docker stops the containers with SIGTERM. A supervisor that then exits 0
-(v0.2.1 does) is not started again by `restart: on-failure`, and the plain
-containers of this dir{{ ' (the signer included)' if validators | length > 0 else '' }} may stay stopped too. After every reboot,
-look, then start by name each service that ran before it (the signer first,
-if it is stopped). Leave a node you stopped on purpose stopped.
+Docker stops the containers with SIGTERM. The supervisor stops gnoland, then
+exits with code 143 (130 on SIGINT): expected, not a failure. `restart:
+on-failure` then starts each supervised container again when Docker comes
+back, and its node starts unless it is under the operator's hold. The plain
+containers of this dir{{ ' (the signer included)' if validators | length > 0 else '' }} follow their own restart policy and may stay
+stopped. After every reboot, look, then start by name each service that ran
+before it ({{ 'the signer first, if it is stopped' if validators | length > 0 else 'if it is stopped' }}).
 
 ```bash
 docker compose ps -a
@@ -235,12 +293,51 @@ docker compose up -d --no-recreate --no-deps {{ s }}
 ```
 {% if validators | length > 0 %}
 
-Then check that the validator signs again, as after a switch.
+Then check that the validator signs again, as after a switch. A supervised
+validator whose signer is still stopped alerts `validator-down`.
 {% endif %}
+
+## Alerts and metrics to watch
+
+{% if nodes | selectattr('metrics_bind', 'ne', '') | list | length > 0 %}
+Metrics: {% for n in nodes if n.metrics_bind | length > 0 %}`{{ n.service }}` on `http://{{ n.metrics_bind }}/metrics`{{ ', ' if not loop.last else '.' }}{% endfor %}{{ '' }}
+{% else %}
+No node of this dir publishes metrics (`metrics_bind`): watch the alerts.
+{% endif %}
+
+- `version-sandbox-failed`, `gnosupervisor_version_sandbox_ok` at 0: the
+  release check's sandbox failed its self-test, so the next halt's release
+  would be refused. The node keeps running. Read the logs.
+- `operator-hold`, `gnosupervisor_state{state="held"}` at 1: a hold keeps
+  gnoland stopped (see "Take a node out").
+{% if validators | length > 0 %}
+- `validator-not-in-set`, `gnosupervisor_validator_in_set` at 0: the node's key
+  is not in the validator set. `planned-removal-set`, `planned-removal-expired`,
+  `planned-removal-invalid`: a planned removal (see "Take a node out");
+  `gnosupervisor_planned_removal_until_seconds` is its end (0: none).
+{% endif %}
+- After each recreate, the log shows `release check sandbox ready` with
+  `"self_test_executed":true`.
+
+## Limits
+
+- The hold{{ ' and a planned removal' if validators | length > 0 else '' }} are files in the data dir, read by
+  this supervisor only. They do not reach another host or a gnoland started
+  by hand.
+- `status`, `switch` and `resume` refuse to run beside a running supervisor
+  (data dir lock): use the alerts and metrics while it runs.
+- `docker compose exec` into a supervised container gets the supervisor's
+  `CAP_SETUID` and `CAP_SETGID`.
+{% if gnosupervisor_webhook_url | length > 0 %}
+- gnoland can read the webhook URL file (it runs as root, as the
+  supervisor). `GNOSUPERVISOR_WEBHOOK_URL` in `gnosupervisor.env` is hidden
+  from gnoland but shown by `docker inspect`.
+{% endif %}
+- Full list: roles/gnosupervisor/README.md, "Limits".
 
 ## Help
 
 - roles/gnosupervisor/README.md in gno-validator-tools: the role, "At a halt
-  (prepare-only)", "Rollback to the plain setup", "Limits".
+  (prepare-only)", "Rollback to the plain setup", "Alert webhook", "Limits".
 - gno-node-supervisor `README.md` ("Live halts", "State file and operator
   commands") and `docs/heal.md`.

@@ -110,6 +110,9 @@
     # The copy every node of the dir shared before: removed once no block
     # names it and no container mounts it.
     _gnosupervisor_legacy_ledger: "{{ _gnosupervisor_n.dir }}/gnosupervisor-upgrades.json"
+    # One webhook URL file per node (gnosupervisor_webhook_url set): a change
+    # recreates the node whose run wrote it (the supervisor reads it at start).
+    _gnosupervisor_webhook_file: "{{ _gnosupervisor_n.dir }}/gnosupervisor-webhook-url-{{ _gnosupervisor_n.service }}"
     _gnosupervisor_marker: "{{ gnosupervisor_state_dir }}/autoheal-timer-off"
     _gnosupervisor_paused_file: "{{ gnosupervisor_state_dir }}/paused-timers"
 
@@ -219,6 +222,21 @@
     src: "{{ _gnosupervisor_ledger }}"
   register: _gnosupervisor_ledger_old
   when: _gnosupervisor_ledger_stat.stat.exists
+
+# The role writes the file and the supervisor follows a link: never through
+# one (it would write the URL wherever the link points).
+- name: Look for the webhook URL file
+  ansible.builtin.stat:
+    path: "{{ _gnosupervisor_webhook_file }}"
+    follow: false
+    get_checksum: false
+  register: _gnosupervisor_webhook_stat
+
+- name: Refuse a webhook URL file that is not a regular file
+  ansible.builtin.assert:
+    that:
+      - not _gnosupervisor_webhook_stat.stat.exists or _gnosupervisor_webhook_stat.stat.isreg
+    fail_msg: "{{ _gnosupervisor_webhook_file }} is not a regular file: remove it by hand."
 
 # --- Which node the Ansible autoheal timer heals ------------------------------------
 # roles/autoheal heals ONE node per host: its unit runs check-stuck.sh from
@@ -493,6 +511,7 @@
       loop:
         - "{{ _gnosupervisor_n.data_dir }}"
         - "{{ _gnosupervisor_n.data_dir }}/gnosupervisor.state"
+        - "{{ _gnosupervisor_n.data_dir }}/gnosupervisor.hold"
       register: _gnosupervisor_rb_stat
 
     # Written by a root container that also runs gnoland: read it only as a
@@ -513,6 +532,21 @@
         fail_msg: >-
           {{ _gnosupervisor_n.data_dir }} not found: set data_dir for this node
           (e.g. <dir>/validator/gnoland-data in compose/validator-sentry-tmkms).
+
+    # The operator's hold (gno-node-supervisor v0.3.0, gnosupervisor hold)
+    # keeps gnoland stopped, a validator taken out for a failover. The plain
+    # image does not read it and would start gnoland: with the key, on a
+    # validator, beside the node that took over.
+    - name: Refuse a rollback of a node under the operator's hold
+      ansible.builtin.assert:
+        that:
+          - not (_gnosupervisor_rb_stat.results[2].stat.exists | default(false))
+        fail_msg: >-
+          {{ _gnosupervisor_n.data_dir }}/gnosupervisor.hold is there: the node
+          is under the operator's hold, which the plain image ignores (it
+          would start gnoland). Keep the node under the supervisor, or lift
+          the hold first (gnosupervisor unhold, once no other node signs with
+          its key), then run again.
 
     # The supervisor writes its state file when it starts: none means the
     # role cannot tell what the node ran.
@@ -1083,12 +1117,15 @@
       register: _gnosupervisor_ledger_result
       when: _gnosupervisor_n.state == 'present'
 
-    # Created empty once, never overwritten: the operator fills it by hand.
+    # Created empty once, never overwritten: the operator fills it by hand
+    # (without gnosupervisor_webhook_url).
     - name: Create gnosupervisor.env if missing (webhook URL, filled by hand)
       ansible.builtin.copy:
         dest: "{{ _gnosupervisor_n.dir }}/gnosupervisor.env"
         content: |
-          # Filled by hand, never committed. Alerts are posted to this webhook.
+          # Filled by hand, never committed. Alerts are posted to this webhook,
+          # unless gnosupervisor_webhook_url is set in the inventory (then the
+          # role removes this line and writes gnosupervisor-webhook-url-<service>).
           # GNOSUPERVISOR_WEBHOOK_URL=https://...
         force: false
         owner: root
@@ -1105,6 +1142,22 @@
       when:
         - _gnosupervisor_n.state == 'present'
         - not ansible_check_mode
+
+    # One line, root, 0600: what the supervisor accepts (it runs as root
+    # here). Written in place of a link (stat above: a regular file or none).
+    # No rescue puts an older URL back: the new one is what the inventory asks.
+    - name: Write the webhook URL file
+      ansible.builtin.copy:
+        dest: "{{ _gnosupervisor_webhook_file }}"
+        content: "{{ gnosupervisor_webhook_url }}\n"
+        owner: root
+        group: root
+        mode: "0600"
+      register: _gnosupervisor_webhook_result
+      no_log: true
+      when:
+        - _gnosupervisor_n.state == 'present'
+        - _gnosupervisor_webhook_on | bool
 
     - name: Note that the override may change
       ansible.builtin.set_fact:
@@ -1244,9 +1297,10 @@
           {{ _gnosupervisor_real_data + _gnosupervisor_real_cache
              + (_gnosupervisor_real_sockets | reject('equalto', '') | list) + _gnosupervisor_real_socket_parents }}
         # Container paths no other mount may be, sit in or hold: what the
-        # supervisor and gnoland read or write (data dir, cache, ledger), the
-        # image's binaries and libraries, name resolution, and what the kernel
-        # provides. The role's own mounts (data dir, cache, ledger) and
+        # supervisor and gnoland read or write (data dir, cache, ledger,
+        # webhook URL file), the image's binaries and libraries, name
+        # resolution, and what the kernel provides. The role's own mounts
+        # (data dir, cache, ledger, webhook URL file) and
         # genesis.json in the data dir are the only exceptions; the signer
         # socket dir is not one (its target is pinned below).
         _data_tgt: /gnoroot/gnoland-data
@@ -1262,6 +1316,7 @@
           {%- set rw_ok = [_gnosupervisor_n.data_dir, _gnosupervisor_n.cache_dir, real[1], real[2]]
                           + ([_gnosupervisor_socket_real] if _gnosupervisor_socket_real | length > 0 else []) -%}
           {%- set ledger_src = [_gnosupervisor_ledger, real[0] ~ '/' ~ (_gnosupervisor_ledger | basename)] -%}
+          {%- set webhook_src = [_gnosupervisor_webhook_file, real[0] ~ '/' ~ (_gnosupervisor_webhook_file | basename)] -%}
           {%- set ro_count = _svc.volumes | default([]) | selectattr('type', 'defined') | selectattr('type', 'equalto', 'bind')
                              | selectattr('read_only', 'defined') | selectattr('read_only') | list | length -%}
           {%- if ro_real | length != ro_count -%}
@@ -1284,6 +1339,7 @@
           {%- set own = (not ro and src in [_gnosupervisor_n.data_dir, real[1]] and tgt == _data_tgt)
                         or (not ro and src in [_gnosupervisor_n.cache_dir, real[2]] and tgt == '/cache')
                         or (ro and src in ledger_src and tgt == '/etc/gnosupervisor/upgrades.json')
+                        or (ro and src in webhook_src and tgt == '/etc/gnosupervisor/webhook-url')
                         or (ro and tgt == _data_tgt ~ '/genesis.json') -%}
           {%- if not own -%}
           {%- for p in _protected -%}
@@ -1622,7 +1678,8 @@
                   or _gnosupervisor_override_merged is changed
                   or _gnosupervisor_override_removed is changed
                   or _gnosupervisor_override_pruned is changed
-                  or _gnosupervisor_ledger_result is changed) }}
+                  or _gnosupervisor_ledger_result is changed
+                  or _gnosupervisor_webhook_result is changed) }}
 
     # A recreate stops the supervisor: never in the middle of a switch or a
     # restore. Read last, just before the recreate; a switch or a restore
@@ -1684,11 +1741,36 @@
         - _gnosupervisor_up_tried | bool
         - _gnosupervisor_live_state_stat.stat.exists
 
+    # The hold check of the rollback, again just before the recreate: the
+    # operator may have set a hold since the start of the run.
+    - name: Look for the operator's hold again before a rollback
+      ansible.builtin.stat:
+        path: "{{ _gnosupervisor_n.data_dir }}/gnosupervisor.hold"
+        follow: false
+        get_checksum: false
+      register: _gnosupervisor_live_hold
+      when:
+        - _gnosupervisor_up_tried | bool
+        - _gnosupervisor_n.state == 'absent'
+        - _gnosupervisor_override_own | bool
+
+    - name: Refuse a rollback of a node put under the operator's hold during the run
+      ansible.builtin.assert:
+        that:
+          - not _gnosupervisor_live_hold.stat.exists
+        fail_msg: >-
+          {{ _gnosupervisor_n.data_dir }}/gnosupervisor.hold appeared during the
+          run: the plain image ignores the hold and would start gnoland. Lift
+          the hold first (gnosupervisor unhold, once no other node signs with
+          its key), then run again.
+      when: _gnosupervisor_live_hold is not skipped
+
     - name: Bring the node's container in line with its compose files
       ansible.builtin.command:
         argv: >-
           {{ ['docker', 'compose', 'up', '--no-deps']
              + (['--detach'] if _gnosupervisor_was_running | bool else ['--no-start'])
+             + (['--force-recreate'] if _gnosupervisor_webhook_result is changed else [])
              + [_gnosupervisor_n.service] }}
         chdir: "{{ _gnosupervisor_n.dir }}"
       register: _gnosupervisor_up
@@ -1696,7 +1778,9 @@
       when: _gnosupervisor_up_tried | bool
 
     # --- The supervisor must really run before anything depends on it ----------------
-    # Prints: status restarts image args / "starting gnoland" lines, "release
+    # Prints: status restarts image args / "starting gnoland" lines plus
+    # operator-hold alerts (under the operator's hold the supervisor runs but
+    # keeps gnoland stopped: the hold is not lifted by a run), "release
     # check sandbox ready" lines (with Landlock, as another user) and release
     # check errors since the container's last start, counted in one pass over
     # the log / seconds since that start / seconds from that start to the
@@ -1721,7 +1805,8 @@
           /"msg":"starting gnoland"/ { a++ }
           /"msg":"release check sandbox ready"/ && /"same_user":false/ && /"landlock":true/ { b++ }
           /"msg":"the release check cannot run/ { c++ }
-          END { print a + 0; print b + 0; print c + 0; print (first == "" ? started : first) }' > "$OUT" &&
+          /"alert":"operator-hold"/ { h++ }
+          END { print a + h; print b + 0; print c + 0; print (first == "" ? started : first) }' > "$OUT" &&
           head -n 3 "$OUT" &&
           echo $(( $(date +%s) - $(date -d "$started" +%s) )) &&
           echo $(( $(date -d "$(sed -n 4p "$OUT")" +%s) - $(date -d "$started" +%s) ))
@@ -2078,8 +2163,9 @@
 
 # --- Ledger copies left unused -------------------------------------------------------
 # After the block: the node's run is over, so no rescue needs a copy removed
-# here. Candidates: this node's own copy once it is rolled back, and the copy
-# the dir's nodes shared before per-node copies once no other block names it.
+# here. Candidates: this node's own copy once it is rolled back, the copy
+# the dir's nodes shared before per-node copies once no other block names it,
+# and this node's webhook URL file when no longer used.
 # Only a regular file that no container mounts goes: a container not
 # recreated yet (gnosupervisor_recreate: false, a stopped one) still mounts
 # its copy, and Docker would make a dir of a missing bind source at its next
@@ -2100,9 +2186,13 @@
       {%- endfor -%}
       {{ ns.hit }}
   ansible.builtin.set_fact:
+    # Also the node's webhook URL file once it is rolled back, or once
+    # gnosupervisor_webhook_url is empty (the variable form is back).
     _gnosupervisor_ledger_unused: >-
       {{ ([_gnosupervisor_ledger] if _gnosupervisor_n.state == 'absent' else [])
-         + ([] if _legacy_named | bool else [_gnosupervisor_legacy_ledger]) }}
+         + ([] if _legacy_named | bool else [_gnosupervisor_legacy_ledger])
+         + ([_gnosupervisor_webhook_file]
+            if _gnosupervisor_n.state == 'absent' or not _gnosupervisor_webhook_on | bool else []) }}
 
 - name: Look at the unused ledger copies
   ansible.builtin.stat:
@@ -2120,7 +2210,7 @@
   check_mode: false
   when: _gnosupervisor_unused_stat.results | selectattr('stat.isreg', 'defined') | selectattr('stat.isreg') | list | length > 0
 
-- name: Remove the ledger copies no container mounts
+- name: Remove the ledger copies and webhook URL files no container mounts
   ansible.builtin.file:
     path: "{{ item.item }}"
     state: absent

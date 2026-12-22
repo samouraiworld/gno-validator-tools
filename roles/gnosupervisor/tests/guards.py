@@ -51,6 +51,7 @@ BASE = {
     "_gnosupervisor_real": {"stdout_lines": [D, D + "/validator/gnoland-data",
                                              "/var/cache/gnosupervisor/abc-validator"]},
     "_gnosupervisor_ledger": D + "/gnosupervisor-upgrades-validator.json",
+    "_gnosupervisor_webhook_file": D + "/gnosupervisor-webhook-url-validator",
     "_gnosupervisor_socket_real": D + "/tmkms/run",
     "_gnosupervisor_real_data": [D + "/sentry/gnoland-data", D + "/validator/gnoland-data"],
     "_gnosupervisor_node_index": 1,
@@ -88,6 +89,17 @@ MOUNTS = {
     "read-only dir over /gnoroot": ([("bind", D + "/x", "/gnoroot", True, D + "/x")], True),
     "another file over the ledger": (
         [("bind", D + "/fake.json", "/etc/gnosupervisor/upgrades.json", True, D + "/fake.json")], True),
+    "the node's webhook URL file": (
+        [("bind", D + "/gnosupervisor-webhook-url-validator", "/etc/gnosupervisor/webhook-url", True,
+          D + "/gnosupervisor-webhook-url-validator")], False),
+    "another node's webhook URL file at the webhook target": (
+        [("bind", D + "/gnosupervisor-webhook-url-sentry", "/etc/gnosupervisor/webhook-url", True,
+          D + "/gnosupervisor-webhook-url-sentry")], True),
+    "the node's webhook URL file read-write": (
+        [("bind", D + "/gnosupervisor-webhook-url-validator", "/etc/gnosupervisor/webhook-url", False, None)], True),
+    "the node's webhook URL file over the ledger": (
+        [("bind", D + "/gnosupervisor-webhook-url-validator", "/etc/gnosupervisor/upgrades.json", True,
+          D + "/gnosupervisor-webhook-url-validator")], True),
     "a file over the supervisor binary": ([("bind", D + "/x", "/usr/bin/gnosupervisor", True, D + "/x")], True),
     "target with ..": ([("bind", D + "/x", "/foo/../gnoroot/gnoland-data/config", True, D + "/x")], True),
     "target /": ([("bind", D + "/x", "/", True, D + "/x")], True),
