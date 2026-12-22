@@ -445,6 +445,26 @@
       {{ (_gnosupervisor_image_label.stdout | default('') | trim)
          if _gnosupervisor_image_label.rc | default(1) == 0 else '' }}
 
+# --webhook-url-file came with v0.3.0: an older published image would refuse
+# the flag only once recreated. Checked before any node changes (a local
+# build has no release label: it is not checked here).
+- name: Refuse the webhook URL file with a published image older than v0.3.0
+  vars:
+    _v: "{{ _gnosupervisor_image_version | regex_replace('^v', '') }}"
+  ansible.builtin.assert:
+    that:
+      - _v is match('^[0-9]+[.][0-9]+[.][0-9]+$') and _v is version('0.3.0', '>=')
+    fail_msg: >-
+      gnosupervisor_webhook_url needs gno-node-supervisor v0.3.0 or later
+      (--webhook-url-file); {{ _gnosupervisor_image_ref }} carries release label
+      '{{ _gnosupervisor_image_version }}'. Use a v0.3.0 or later image, or
+      leave gnosupervisor_webhook_url empty.
+  when:
+    - _gnosupervisor_webhook_on | bool
+    - not (_gnosupervisor_build | bool)
+    - _gnosupervisor_any_present | bool
+    - not ansible_check_mode
+
 # --- Nodes ---------------------------------------------------------------------
 - name: Apply each node
   ansible.builtin.include_tasks: node.yml

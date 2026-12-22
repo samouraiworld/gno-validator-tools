@@ -347,7 +347,8 @@ It is never in the repository in plain text. Two forms, one per host:
   passes `--webhook-url-file`. The override sets `GNOSUPERVISOR_WEBHOOK_URL`
   empty over `gnosupervisor.env` (the supervisor refuses both). A container
   older than its file (a changed URL, or a run that failed before the
-  recreate) is recreated. Once every node of the host ran without error,
+  recreate) is recreated: the role compares the file's mtime with the
+  container's creation time, so never edit or restore the file by hand. Once every node of the host ran without error,
   the role removes the `GNOSUPERVISOR_WEBHOOK_URL=` line from each dir's
   `gnosupervisor.env` (not with `gnosupervisor_recreate: false`). The URL is
   then out of `docker inspect`, but gnoland, which runs as root like the
@@ -575,12 +576,20 @@ switch or a restore.
   `starting gnoland`. Only gno-node-supervisor v0.3.0 or later reads the hold:
   - a rollback (`state: absent`) of a held node is refused, before any change
     and again just before the recreate (the plain image would start gnoland);
-  - a recreate of a held node is refused unless the image's
+  - a run that changes a held node's files is refused unless the image's
     `org.opencontainers.image.version` label is v0.3.0 or later (a local
-    build has no label);
-  - a run that fails after the recreate of a node that is now held keeps the
-    new files and the container (the previous ones may ignore the hold), and
-    says so.
+    build has no label; the label is what the image says, not a proof);
+  - a run that fails once compose up started on a node that is now held
+    keeps the new files and the container (the previous ones may ignore the
+    hold), and says so;
+  - `gnosupervisor_webhook_url` with a published image labelled below v0.3.0
+    is refused before any change.
+
+  The hold fences this supervisor only, not another host or a gnoland
+  started by hand: a failover still needs the other node kept off the key
+  until the `operator-hold` alert. A rollback (`state: absent`) is refused
+  whenever the hold file is there, even on a node already plain: remove a
+  stale hold file by hand.
 
   A hold set in the seconds between the check and the recreate is not
   caught. The checks read the data dir the inventory names (`data_dir`). With

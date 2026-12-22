@@ -990,6 +990,7 @@
     _gnosupervisor_removed: false
     _gnosupervisor_ledger_touched: false
     _gnosupervisor_up_tried: false
+    _gnosupervisor_up_ran: false
     _gnosupervisor_was_running: false
 
 - name: Apply the node
@@ -1143,19 +1144,19 @@
         - _gnosupervisor_n.state == 'present'
         - not ansible_check_mode
 
-    # Created empty with mode 0600 first: copy gives a new file the umask's
-    # mode before it sets 0600, and keeps an existing file's mode.
-    - name: Create the webhook URL file empty, mode 0600 (first run)
+    # Mode 0600 before any content: copy gives a new file the umask's mode,
+    # and an existing one its own mode, until it sets 0600 after the rename.
+    # A new file is created empty; an existing one keeps its times.
+    - name: Make the webhook URL file root-only before writing it
       ansible.builtin.file:
         path: "{{ _gnosupervisor_webhook_file }}"
-        state: touch
+        state: "{{ 'file' if _gnosupervisor_webhook_stat.stat.exists else 'touch' }}"
         owner: root
         group: root
         mode: "0600"
       when:
         - _gnosupervisor_n.state == 'present'
         - _gnosupervisor_webhook_on | bool
-        - not _gnosupervisor_webhook_stat.stat.exists
 
     # One line, root, 0600: what the supervisor accepts (it runs as root
     # here). Written in place of a link (stat above: a regular file or none).
@@ -1701,6 +1702,8 @@
         executable: /bin/bash
       environment:
         CREATED: "{{ '{{' }}.Created{{ '}}' }}"
+        # A decimal point in stat's and date's output.
+        LC_ALL: C
       register: _gnosupervisor_webhook_age
       changed_when: false
       when:
@@ -1810,6 +1813,8 @@
         - _gnosupervisor_live_hold is not skipped
         - _gnosupervisor_n.state == 'absent'
 
+    # Only when this run changes the node's files (a rerun with nothing new
+    # leaves the held container as it is).
     - name: Refuse to recreate a held node with a supervisor that ignores the hold
       vars:
         _v: "{{ _gnosupervisor_image_version | default('') | regex_replace('^v', '') }}"
@@ -1827,6 +1832,16 @@
       when:
         - _gnosupervisor_live_hold is not skipped
         - _gnosupervisor_n.state == 'present'
+        - _gnosupervisor_override_result is changed
+          or _gnosupervisor_override_merged is changed
+          or _gnosupervisor_ledger_result is changed
+          or _gnosupervisor_webhook_stale | bool
+
+    # From here the container may run the new files (compose up started).
+    - name: Note that the container is brought in line
+      ansible.builtin.set_fact:
+        _gnosupervisor_up_ran: true
+      when: _gnosupervisor_up_tried | bool
 
     - name: Bring the node's container in line with its compose files
       ansible.builtin.command:
@@ -1973,11 +1988,15 @@
   # node keeps exactly one healer. A container that was not running stays not
   # running.
   rescue:
-    # A container this run brought in line, under the operator's hold now:
-    # the previous files may run the plain image or a supervisor older than
-    # v0.3.0, which ignore the hold and would start gnoland (with the key, on
-    # a validator taken out for a failover). The rescue then keeps the new
-    # files and the container as they are (Stop here says so).
+    # A container this run brought in line under the supervisor (compose up
+    # started), under the operator's hold now: the previous files may run the
+    # plain image or a supervisor older than v0.3.0, which ignore the hold and
+    # would start gnoland (with the key, on a validator taken out for a
+    # failover). The rescue then keeps the new files and the container as
+    # they are (Stop here says so). Never for a rollback: its new files are
+    # the plain setup, and the previous ones run the supervisor. A failure
+    # before compose up leaves the container on the previous files: they go
+    # back on disk as usual.
     - name: Look for the operator's hold (rescue)
       ansible.builtin.stat:
         path: "{{ _gnosupervisor_n.data_dir }}/gnosupervisor.hold"
@@ -1985,7 +2004,9 @@
         get_checksum: false
       register: _gnosupervisor_rescue_hold
       failed_when: false
-      when: _gnosupervisor_up_tried | default(false) | bool
+      when:
+        - _gnosupervisor_up_ran | default(false) | bool
+        - _gnosupervisor_n.state == 'present'
 
     - name: Note whether the rescue keeps the new files
       ansible.builtin.set_fact:
