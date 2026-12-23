@@ -445,14 +445,32 @@ and nothing stops a change made on the host after the run.
   its signer is tmkms. With tmkms, `prepare_only: false` lets the supervisor
   switch it on its own at a voted halt: it stops the old gnoland and starts
   the new release at the same height, through the same signer, as the
-  operator's `switch` and `up -d` do. tmkms keeps the last height, round and
-  step it signed in its state file (`state_file`), shared by all its
-  connections, and refuses a second signature at the same place, across its
-  restarts and while an old gnoland is still connected. gnokms signs the
+  operator's `switch` and `up -d` do. tmkms keeps the last height, round,
+  step and block it signed in its state file (`state_file`), shared by all
+  the connections of its process, and refuses a conflicting signature there
+  (it signs the same vote again, which is not a double signature), across
+  its restarts and while an old gnoland is still connected. gnokms signs the
   bytes it gets; the only check is the `priv_validator_state.json` inside
-  each gnoland process, so a gnokms validator stays prepare-only. tmkms
-  writes its state file without fsync, and an old copy put back (a restore)
-  voids the check: never restore it (`TMKMS.md`).
+  each gnoland process, so a gnokms validator stays prepare-only.
+- With `prepare_only: false`, no local validator key in the data dir:
+  neither `secrets/<local_signer>` (`consensus.priv_validator.local_signer`
+  in `config.toml`) nor `secrets/priv_validator_key.json` may exist. A
+  release that does not know `tmkms_listener` ignores it and signs with that
+  file, out of tmkms's sight; without the file it makes a random key that is
+  not in the validator set, so the node stops signing instead of signing
+  twice. Check that `tmkms/secrets/consensus.key` is backed up (`TMKMS.md`),
+  then remove the file.
+- What the role cannot see, and the operator keeps true: exactly one tmkms
+  process holds this key, anywhere (a second one, a leftover sidecar after a
+  move to two hosts or a copy on the signer host, has a state file of its
+  own); its state file is never put back from a backup or deleted on the
+  same chain (a voted halt keeps the `chain_id`: it is never a "new chain"),
+  and survives a crash (tmkms renames a temp file without fsync: keep
+  `tmkms/secrets` on a journaled file system). The check also rests on the
+  height, round, step and block gnoland's `tmkms_listener` sends tmkms.
+- The signer is read at each playbook run, not at the switch. Before moving
+  a validator to another signer (gnokms, `TMKMS.md` §11), set
+  `prepare_only: true` and run the playbook first.
 - No `snapshot.sh`, `autoheal.sh`, `restore.sh` or `check-stuck.sh` in its dir
   (roles/snapshotter, roles/autoheal; on a shared dir that includes the
   sentry's autoheal), and no `gno-snapshot` or `gno-autoheal-check` timer or

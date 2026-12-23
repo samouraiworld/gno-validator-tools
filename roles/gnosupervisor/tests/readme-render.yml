@@ -149,6 +149,58 @@
           - "Go on with the next node"
           - "### 2."
           - "external signer"
+      # Sentry and tmkms validator both switch by themselves (the Onyx
+      # target): no manual section, but the switch-failed help and the
+      # other halt alerts stay.
+      - name: both-automatic
+        dir: /root/onyx
+        nodes:
+          - service: sentry
+            dir: /root/onyx
+            role: sentry
+            data_dir: /root/onyx/sentry/gnoland-data
+            prepare_only: false
+          - service: validator
+            dir: /root/onyx
+            role: validator
+            allow_validator: true
+            data_dir: /root/onyx/validator/gnoland-data
+            signer_socket_dir: /root/onyx/tmkms/run
+            prepare_only: false
+        want:
+          - "`sentry`, `validator`: not prepare-only, they switch"
+          - "`validator` is a validator that switches by itself"
+          - "`attempted double sign`"
+          - "It needs no command; on `switch-failed`, see below."
+          - "A failed switch (`switch-failed`) or a crash loop (`crash-loop`) stops the"
+          - "`halt-state-unknown`"
+          - "`switch-waiting` every 15 minutes"
+        not_want:
+          - "### 1."
+          - "here is prepare-only"
+          - "stops, you switch (prepare-only)"
+      # A tmkms validator that switches by itself behind a prepare-only
+      # sentry: the README says to switch the sentry at once.
+      - name: validator-auto-sentry-manual
+        dir: /root/onyx
+        nodes:
+          - service: sentry
+            dir: /root/onyx
+            role: sentry
+            data_dir: /root/onyx/sentry/gnoland-data
+            prepare_only: true
+          - service: validator
+            dir: /root/onyx
+            role: validator
+            allow_validator: true
+            data_dir: /root/onyx/validator/gnoland-data
+            prepare_only: false
+        want:
+          - "`sentry` here is prepare-only: switch it at once (below)."
+          - "Until then `validator` runs the new release with no peer on it."
+          - "### 1. `sentry` (sentry)"
+        not_want:
+          - "### 2."
 
   tasks:
     # Under names of their own: include_vars would win over the cases' vars.

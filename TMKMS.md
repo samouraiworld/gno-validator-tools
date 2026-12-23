@@ -272,8 +272,12 @@ these for you):
    `kms-identity.key` (tmkms side). None of these come from the snapshot
    archive — the archive is chain data only.
 3. The restored `consensus_state.json`'s height/round/step must be **≥**
-   whatever that key last signed. If unsure which copy is newer, treat the
-   most recent one you have as authoritative and never go backwards.
+   whatever that key last signed. A backup taken before the last signature
+   is older than that, whatever its date: if no copy is known to be at least
+   the last signed height, keep the validator stopped until the chain has
+   committed past every height the key may have signed, then set the state
+   to that height. Never go backwards. A voted halt keeps the `chain_id`: it
+   is never a "new chain" (§10), so the state file stays.
 
 Sequence:
 
@@ -502,6 +506,11 @@ Write the highest step, so the node never signs that height and round again.
 Procedure (rehearsed on the devnet: `make gnokms-import`, `make switch-to-gnokms`,
 `make switch-to-tmkms`, see `devnet/signer-switch.sh`):
 
+0. Under gnosupervisor with `prepare_only: false` (the automatic switch,
+   tmkms only): set `prepare_only: true` for the validator in the inventory
+   and run `install-gnosupervisor.yml` first. The role reads the signer at
+   each run only; a validator moved to gnokms by hand would keep switching
+   on its own at the next halt.
 1. Import the key: build `tools/gnokms-import-key` against the gno version the
    node runs, then
    `gnokms-import-key -tmkms-key consensus.key -expect-address <g1 validator address> -home <keybase>`.

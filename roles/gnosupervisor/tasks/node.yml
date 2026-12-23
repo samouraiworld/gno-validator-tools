@@ -811,6 +811,52 @@
         - _gnosupervisor_n.role == 'validator'
         - not gnosupervisor_allow_unguarded | bool
 
+    # A release that does not know tmkms_listener ignores it (gnoland skips
+    # unknown config keys) and signs with the local key file instead, out of
+    # tmkms's sight: with the validator's key there, that is a double
+    # signing path the automatic switch would take with no operator
+    # watching. Without the file gnoland makes a new random key, which is
+    # not in the validator set: the node stops signing, it never signs twice.
+    # So the automatic switch needs the local key file gone (the key is in
+    # tmkms's consensus.key, backed up: TMKMS.md). The default name is looked
+    # at too, whatever local_signer says.
+    - name: Look for the validator's local key file
+      vars:
+        _ls: "{{ (_gnosupervisor_val_signer.stdout | from_json).local_signer }}"
+      ansible.builtin.stat:
+        path: "{{ item }}"
+        follow: false
+        get_checksum: false
+      loop: "{{ [_gnosupervisor_n.data_dir ~ '/secrets/' ~ (_ls | regex_replace('^/+', '')),
+                 _gnosupervisor_n.data_dir ~ '/secrets/priv_validator_key.json'] | unique }}"
+      register: _gnosupervisor_val_localkey
+      when:
+        - _gnosupervisor_n.role == 'validator'
+        - not _gnosupervisor_n.prepare_only
+        - not gnosupervisor_allow_unguarded | bool
+
+    - name: Refuse the automatic switch on a validator that keeps a local key file
+      vars:
+        _ls: "{{ (_gnosupervisor_val_signer.stdout | from_json).local_signer }}"
+        _found: "{{ _gnosupervisor_val_localkey.results | selectattr('stat.exists') | map(attribute='item') | list }}"
+      ansible.builtin.assert:
+        that:
+          - _ls is not search('(^|/)\.\.(/|$)')
+          - _found | length == 0
+        fail_msg: >-
+          {{ _gnosupervisor_n.dir }} {{ _gnosupervisor_n.service }}:
+          prepare_only: false needs no local validator key in the data dir
+          ({{ _found | join(', ') if _found | length > 0
+              else 'consensus.priv_validator.local_signer may not hold ".."' }}).
+          A new release that does not know tmkms_listener would sign with it,
+          out of tmkms's sight. Check that tmkms/secrets/consensus.key is
+          backed up (TMKMS.md), remove the file, then run again; or set
+          prepare_only: true.
+      when:
+        - _gnosupervisor_n.role == 'validator'
+        - not _gnosupervisor_n.prepare_only
+        - not gnosupervisor_allow_unguarded | bool
+
     # A signer on a unix socket reaches the node only through a bind mount
     # of its socket dir: that dir must be the node's signer_socket_dir (its
     # mount is checked once the override is rendered). A tcp:// signer, on
