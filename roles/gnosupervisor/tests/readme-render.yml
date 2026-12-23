@@ -101,6 +101,9 @@
           - "gnoland can read the webhook URL file"
           - "Then check that the validator signs again"
           - "docker compose up -d --no-recreate --no-deps validator"
+          - "then echo \"validator: killed under the hold, not started\"; else docker compose up -d --no-recreate --no-deps validator; fi"
+          - "docker inspect --format json \"$id\" | grep -q '\"RestartPolicy\":{\"Name\":\"no\"'; then"
+          - "The lines below skip such a container."
           - "count two outages for the validator"
           - "`halt-state-unknown`"
         not_want:

@@ -584,7 +584,8 @@ switch or a restore.
     `gnosupervisor_recreate: false` too (the next compose up would start
     gnoland). Its container, running or not, is killed with restart policy
     `no` (that image would start gnoland at its next restart), before that
-    refusal too, and the run fails;
+    refusal too, and the run fails, unless the container itself carries a
+    v0.3.0 or later label and runs no gnoland process;
   - a node held after the recreate whose supervisor logs `starting gnoland`
     (held before the recreate, or held since on an image without a v0.3.0
     or later label) is killed at once after its restart policy is set to
@@ -601,8 +602,8 @@ switch or a restore.
     alert since its start yet, or docker cannot tell). The autoheal units
     stay retired for a held node. After a kill the paused timers stay
     stopped but enabled (the run names them, and they start again at the
-    next boot: disable them until the hold is lifted); the next run resumes
-    them. A run refused before compose up
+    next boot: disable them until the hold is lifted); no later run starts
+    them again. A run refused before compose up
     puts the previous files back on disk and leaves the container alone;
   - `gnosupervisor_webhook_url` with a published image labelled below v0.3.0
     is refused before any change.

@@ -306,13 +306,17 @@ containers of this dir{{ ' (the signer included)' if validators | length > 0 els
 stopped. After every reboot, look, then start by name each service that ran
 before it ({{ 'the signer first, if it is stopped' if validators | length > 0 else 'if it is stopped' }}).
 Never start a node whose container the role killed under the operator's hold
-(a run failed and said so; its restart policy is `no`): its supervisor
-ignores the hold.
+(a run failed and said so; its restart policy is `no`): its supervisor may
+ignore the hold. The lines below skip such a container.
 
 ```bash
 docker compose ps -a
 {% for s in services %}
+{% if s in (nodes | map(attribute='service') | list) %}
+id=$(docker compose ps -aq {{ s }}); if [ -n "$id" ] && docker inspect --format json "$id" | grep -q '"RestartPolicy":{"Name":"no"'; then echo "{{ s }}: killed under the hold, not started"; else docker compose up -d --no-recreate --no-deps {{ s }}; fi
+{% else %}
 docker compose up -d --no-recreate --no-deps {{ s }}
+{% endif %}
 {% endfor %}
 ```
 {% if validators | length > 0 %}
