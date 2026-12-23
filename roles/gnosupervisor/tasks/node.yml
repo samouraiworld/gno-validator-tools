@@ -2351,8 +2351,12 @@
           {{ ("(GNOLAND MAY RUN UNDER THE OPERATOR'S HOLD: the container could not be killed; run docker update"
               ~ ' --restart=no, then docker kill, on it now, and check that no other node signs with its key)')
              if (_gnosupervisor_held_started | default(false) | bool and not _gnosupervisor_held_stopped | default(false) | bool)
-             else ('(the container was killed and its restart policy set to no: its supervisor ran gnoland under the'
-              ~ " operator's hold (" ~ _gnosupervisor_n.data_dir ~ '/gnosupervisor.hold); never start it while the hold'
+             else ('(the container was killed and its restart policy set to no: its supervisor '
+              ~ ('could not be checked (docker compose top failed) and may have run gnoland'
+                 if (_gnosupervisor_held_top is defined and _gnosupervisor_held_top is not skipped
+                     and _gnosupervisor_held_top.stdout | default('unknown') | trim == 'unknown')
+                 else 'ran gnoland')
+              ~ " under the operator's hold (" ~ _gnosupervisor_n.data_dir ~ '/gnosupervisor.hold); never start it while the hold'
               ~ ' is there, check at once that no other node signs with its key; the paused timers stay off; '
               ~ ('the new files were kept)' if _gnosupervisor_rescue_keep | default(false) | bool
                  else 'the files on disk are the ones it runs)'))
