@@ -80,9 +80,14 @@ and fails with a clear message instead.
 3. **Create directories**: `tmkms/`, `tmkms/secrets/`, `tmkms/run/` under
    `tmkms_remote_dir`, all mode `0700`.
 4. **Assert node secrets exist**: fail with a clear message if
-   `priv_validator_key.json` is absent — the operator runs
-   `gnoland secrets init` manually first (see `DEPLOYMENT_RUNBOOK.md`; with
-   gno >= v1.9.0 add `-validator-key-type ed25519`).
+   `priv_validator_key.json` is absent and `tmkms/secrets/consensus.key`
+   does not exist yet — the operator runs `gnoland secrets init` manually
+   first (see `DEPLOYMENT_RUNBOOK.md`; with gno >= v1.9.0 add
+   `-validator-key-type ed25519`). Once `consensus.key` exists, the key file
+   may be removed (roles/gnosupervisor needs it gone for the automatic
+   switch of a validator); the ed25519 check is then skipped. Never run
+   `gnoland secrets init` again on that validator: it would write a new
+   key file, which the gnosupervisor role refuses.
 5. **Build the tmkms image** (when `tmkms_build_image: true`): copy
    `files/Dockerfile` to the host and run `docker build`.
 6. **Render `tmkms.toml`** from `templates/tmkms.toml.j2` (mode `0600`):
