@@ -243,15 +243,15 @@ supervisor itself keeps running and alerts `operator-hold` (no
 past maintenance, proves nothing) and no `gnoland start` process left in the
 container. The wait below checks both, from the time taken before the hold,
 and prints `out` only when every check worked (a docker error keeps it
-waiting). On a node that was already held, the next `operator-hold` alert
+waiting). A failed `hold` command stops the paste there: no wait, no `out`. On a node that was already held, the next `operator-hold` alert
 can take up to 30 minutes (lasting alerts repeat every 30 minutes).
 {% for n in nodes %}
 
 ```bash
-T=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)
-docker compose exec {{ n.service }} gnosupervisor hold --data-dir=/gnoroot/gnoland-data --reason=maintenance
-until a=$(docker compose logs --since "$T" {{ n.service }}) && grep -q '"alert":"operator-hold"' <<<"$a" \
-  && p=$(docker compose top {{ n.service }}) && ! grep -q 'gnoland start' <<<"$p"; do sleep 2; done; echo out
+T=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ) \
+  && docker compose exec {{ n.service }} gnosupervisor hold --data-dir=/gnoroot/gnoland-data --reason=maintenance \
+  && until a=$(docker compose logs --since "$T" {{ n.service }}) && grep -q '"alert":"operator-hold"' <<<"$a" \
+  && p=$(docker compose top {{ n.service }}) && ! grep -q 'gnoland start' <<<"$p"; do sleep 2; done && echo out
 {% if n.metrics_bind | length > 0 %}
 curl -s http://{{ n.metrics_bind }}/metrics | grep 'gnosupervisor_state{state="held"}'   # must end in 1
 {% endif %}

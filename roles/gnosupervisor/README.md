@@ -582,7 +582,8 @@ switch or a restore.
     for it (compose may recreate on what no file shows, such as a new image
     behind the same tag), and a run that changes its files is refused, with
     `gnosupervisor_recreate: false` too (the next compose up would start
-    gnoland). The run says the container was left as it is and not checked;
+    gnoland). The run says the container was left as it is; only its
+    process list is checked (next item), before that refusal;
   - a node held after the recreate whose supervisor logs `starting gnoland`
     (held before the recreate, or held since on an image without a v0.3.0
     or later label) is killed at once after its restart policy is set to
@@ -590,10 +591,18 @@ switch or a restore.
     and the run fails; the rescue keeps the files, leaves the container
     stopped and the paused timers off. A held node whose container is left
     as it is (see above) and runs a gnoland process, or whose process list
-    cannot be read, is killed the same way;
+    cannot be read, is killed the same way, also when the run then refuses
+    its files;
   - a run that fails once compose up started on a node that is now held
     keeps the new files, the new ledger copy and the container (the previous
-    ones may ignore the hold), and says so. A run refused before compose up
+    ones may ignore the hold), and says so. It contains that node as above
+    first: killed if its new files run an image without a v0.3.0 or later
+    label (the hold was set during the run), or if it was held before the
+    recreate and is not shown to keep gnoland stopped (it logged `starting
+    gnoland`, runs a gnoland process, has logged no `operator-hold` alert
+    since its start yet, or docker cannot tell). The
+    autoheal units stay retired and the paused timers stay off for a held
+    node. A run refused before compose up
     puts the previous files back on disk and leaves the container alone;
   - `gnosupervisor_webhook_url` with a published image labelled below v0.3.0
     is refused before any change.

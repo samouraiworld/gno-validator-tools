@@ -992,8 +992,10 @@
     _gnosupervisor_up_tried: false
     _gnosupervisor_up_ran: false
     _gnosupervisor_held_old: false
+    _gnosupervisor_image_new: false
     _gnosupervisor_held_stopped: false
     _gnosupervisor_held_started: false
+    _gnosupervisor_contain_reason: ran
     _gnosupervisor_was_running: false
 
 - name: Apply the node
@@ -1839,10 +1841,27 @@
       vars:
         _v: "{{ _gnosupervisor_image_version | default('') | regex_replace('^v', '') }}"
       ansible.builtin.set_fact:
+        _gnosupervisor_image_new: "{{ _v is match('^[0-9]+[.][0-9]+[.][0-9]+$') and _v is version('0.3.0', '>=') }}"
         _gnosupervisor_held_old: >-
           {{ _gnosupervisor_n.state == 'present'
              and (_gnosupervisor_live_hold.stat.exists | default(false))
              and not (_v is match('^[0-9]+[.][0-9]+[.][0-9]+$') and _v is version('0.3.0', '>=')) }}
+
+    # The container left as it is may run a supervisor that ignores the hold
+    # and gnoland with it: contained below like a recreate that started
+    # gnoland. A failed look counts as a gnoland process. Read before the
+    # refusal just below: when it fails, the rescue contains the node too.
+    - name: Look for a gnoland process in the held node's container
+      ansible.builtin.shell:
+        cmd: >-
+          p=$(docker compose top {{ _gnosupervisor_n.service | quote }}) || { echo unknown; exit 0; };
+          if grep -q 'gnoland start' <<<"$p"; then echo running; else echo none; fi
+        chdir: "{{ _gnosupervisor_n.dir }}"
+        executable: /bin/bash
+      register: _gnosupervisor_held_top
+      changed_when: false
+      check_mode: false
+      when: _gnosupervisor_held_old | bool
 
     - name: Refuse to change a held node's files for a supervisor that ignores the hold
       ansible.builtin.assert:
@@ -1870,21 +1889,6 @@
       when:
         - _gnosupervisor_held_old | bool
         - _gnosupervisor_up_tried | bool
-
-    # The container left as it is may run a supervisor that ignores the hold
-    # and gnoland with it: contained below like a recreate that started
-    # gnoland. A failed look counts as a gnoland process.
-    - name: Look for a gnoland process in the held node's container
-      ansible.builtin.shell:
-        cmd: >-
-          p=$(docker compose top {{ _gnosupervisor_n.service | quote }}) || { echo unknown; exit 0; };
-          if grep -q 'gnoland start' <<<"$p"; then echo running; else echo none; fi
-        chdir: "{{ _gnosupervisor_n.dir }}"
-        executable: /bin/bash
-      register: _gnosupervisor_held_top
-      changed_when: false
-      check_mode: false
-      when: _gnosupervisor_held_old | bool
 
     # From here the container may run the new files (compose up started).
     - name: Note that the container is brought in line
@@ -2028,6 +2032,10 @@
                               is match('^[0-9]+[.][0-9]+[.][0-9]+$') else false)))
              or (_gnosupervisor_held_old | bool and not ansible_check_mode
                  and _gnosupervisor_held_top.stdout | default('unknown') | trim != 'none') }}
+        _gnosupervisor_contain_reason: >-
+          {{ 'unknown' if (_gnosupervisor_held_old | bool
+                           and _gnosupervisor_held_top.stdout | default('unknown') | trim == 'unknown')
+             else 'ran' }}
 
     - name: Kill a held node whose supervisor started gnoland
       ansible.builtin.shell:
@@ -2137,6 +2145,87 @@
         _gnosupervisor_rescue_keep: >-
           {{ _gnosupervisor_rescue_hold is not skipped
              and (_gnosupervisor_rescue_hold.stat.exists | default(true)) }}
+
+    # A failure before the block's own hold containment (compose up, the
+    # ready wait, a container that stopped or restarted, the refusal of a
+    # held node's files) must not leave gnoland running under the hold.
+    # Contained here, as the block does: a held node whose new files run an
+    # image without a v0.3.0 or later label (the hold was set since the
+    # check before the recreate) is killed at once; one on a v0.3.0 or later
+    # image held since before the recreate is killed unless it is shown to
+    # keep gnoland stopped: no "starting gnoland" since its start, and, if it
+    # runs, no gnoland process and an operator-hold alert since its start
+    # (any docker error counts as not shown; a v0.3.0 image stops gnoland on
+    # its own under a hold set since the recreate, as in the block); a held node left
+    # as it is on an older image (files refused) is killed if it ran gnoland
+    # or could not be checked. A kill the block tried and failed is tried
+    # again. The paused timers then stay stopped (always block).
+    - name: Look for a gnoland process in the held node's container (rescue)
+      ansible.builtin.shell:
+        cmd: >-
+          set -o pipefail;
+          id=$(docker compose ps --all --quiet {{ _gnosupervisor_n.service | quote }}) && [ -n "$id" ]
+          && st=$(docker inspect --format "$FMT" "$id") && read -r status started <<<"$st"
+          && logs=$(docker logs --since "$started" "$id" 2>&1) || { echo unknown; exit 0; };
+          if grep -q '"msg":"starting gnoland"' <<<"$logs"; then echo running; exit 0; fi;
+          case "$status" in created|exited|dead) echo none; exit 0;; esac;
+          p=$(docker compose top {{ _gnosupervisor_n.service | quote }}) || { echo unknown; exit 0; };
+          if grep -q 'gnoland start' <<<"$p"; then echo running; exit 0; fi;
+          if grep -q '"alert":"operator-hold"' <<<"$logs"; then echo none; else echo unknown; fi
+        chdir: "{{ _gnosupervisor_n.dir }}"
+        executable: /bin/bash
+      environment:
+        FMT: "{{ '{{' }}.State.Status{{ '}}' }} {{ '{{' }}.State.StartedAt{{ '}}' }}"
+      register: _gnosupervisor_rescue_top
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when:
+        - not ansible_check_mode
+        - _gnosupervisor_rescue_keep | bool
+        - _gnosupervisor_image_new | bool
+        - _gnosupervisor_live_hold.stat.exists | default(false)
+        - not _gnosupervisor_held_started | bool
+
+    - name: Note whether the rescue must stop the held node
+      vars:
+        _top_old: >-
+          {{ (_gnosupervisor_held_old | bool and _gnosupervisor_held_top is defined
+              and _gnosupervisor_held_top is not skipped)
+             | ternary(_gnosupervisor_held_top.stdout | default('unknown') | trim, 'skipped') }}
+        _top_new: >-
+          {{ (_gnosupervisor_rescue_top is not skipped)
+             | ternary(_gnosupervisor_rescue_top.stdout | default('unknown') | trim, 'skipped') }}
+        _keep_old: "{{ _gnosupervisor_rescue_keep | bool and not _gnosupervisor_image_new | bool }}"
+      ansible.builtin.set_fact:
+        _gnosupervisor_rescue_contain: >-
+          {{ not ansible_check_mode and not _gnosupervisor_held_stopped | bool
+             and (_gnosupervisor_held_started | bool or _keep_old | bool
+                  or _top_old not in ['none', 'skipped'] or _top_new not in ['none', 'skipped']) }}
+        _gnosupervisor_contain_reason: >-
+          {{ _gnosupervisor_contain_reason if _gnosupervisor_held_started | bool
+             else ('old' if _keep_old | bool
+                   else ('unknown' if 'unknown' in [_top_old, _top_new] else 'ran')) }}
+
+    - name: Kill a held node whose supervisor may run gnoland (rescue)
+      ansible.builtin.shell:
+        cmd: >-
+          id=$(docker compose ps --all --quiet {{ _gnosupervisor_n.service | quote }}) && [ -n "$id" ] &&
+          docker update --restart=no "$id" >/dev/null &&
+          { docker kill "$id" >/dev/null 2>&1 || true; } &&
+          [ "$(docker inspect --format '{{ '{{' }}.State.Running{{ '}}' }} {{ '{{' }}.HostConfig.RestartPolicy.Name{{ '}}' }}' "$id")" = "false no" ]
+        chdir: "{{ _gnosupervisor_n.dir }}"
+        executable: /bin/bash
+      register: _gnosupervisor_rescue_stop
+      changed_when: true
+      failed_when: false
+      when: _gnosupervisor_rescue_contain | bool
+
+    - name: Note that the held node was stopped (rescue)
+      ansible.builtin.set_fact:
+        _gnosupervisor_held_started: true
+        _gnosupervisor_held_stopped: "{{ _gnosupervisor_rescue_stop.rc | default(1) == 0 }}"
+      when: _gnosupervisor_rescue_contain | bool
 
     - name: Put the previous compose override back
       ansible.builtin.copy:
@@ -2336,10 +2425,15 @@
         - _gnosupervisor_heals_this | bool
         - not _gnosupervisor_old_heals | bool
         - not ansible_check_mode
+        - not _gnosupervisor_held_started | bool
+        - not _gnosupervisor_rescue_keep | bool
 
+    # Also off for a held node (kept or contained): the timer could start it.
     - name: Keep the autoheal timer off only if the previous override heals
       ansible.builtin.set_fact:
-        _gnosupervisor_turned_off: "{{ _gnosupervisor_old_heals | bool }}"
+        _gnosupervisor_turned_off: >-
+          {{ _gnosupervisor_old_heals | bool or _gnosupervisor_rescue_keep | bool
+             or _gnosupervisor_held_started | bool }}
       when: _gnosupervisor_heals_this | bool
 
     - name: Stop here
@@ -2352,10 +2446,10 @@
               ~ ' --restart=no, then docker kill, on it now, and check that no other node signs with its key)')
              if (_gnosupervisor_held_started | default(false) | bool and not _gnosupervisor_held_stopped | default(false) | bool)
              else ('(the container was killed and its restart policy set to no: its supervisor '
-              ~ ('could not be checked (docker compose top failed) and may have run gnoland'
-                 if (_gnosupervisor_held_top is defined and _gnosupervisor_held_top is not skipped
-                     and _gnosupervisor_held_top.stdout | default('unknown') | trim == 'unknown')
-                 else 'ran gnoland')
+              ~ ({'unknown': 'could not be shown to keep gnoland stopped (no operator-hold alert'
+                             ~ ' since its start, or docker failed) and may have run gnoland',
+                  'old': 'runs an image without a v0.3.0 or later label, which ignores the hold'}
+                 [_gnosupervisor_contain_reason] | default('ran gnoland'))
               ~ " under the operator's hold (" ~ _gnosupervisor_n.data_dir ~ '/gnosupervisor.hold); never start it while the hold'
               ~ ' is there, check at once that no other node signs with its key; the paused timers stay off; '
               ~ ('the new files were kept)' if _gnosupervisor_rescue_keep | default(false) | bool
@@ -2389,6 +2483,10 @@
                     else ' WARNING: the autoheal units could not be retired: check'
                          ~ ' systemctl status gno-autoheal-check.timer (two healers).')
                    if _gnosupervisor_old_heals | bool
+                   else (" The autoheal units were left retired: the node is under the operator's hold;"
+                         ~ ' run again once it is lifted.')
+                   if (_gnosupervisor_rescue_keep | default(false) | bool
+                       or _gnosupervisor_held_started | default(false) | bool)
                    else (' The autoheal units are back (the container does not heal).'
                          if _gnosupervisor_rescue_back.rc | default(1) == 0
                          else ' WARNING: the autoheal units could not be put back (no healer):'
