@@ -65,16 +65,27 @@
 # whose pubkey goes into genesis), which lives on this same host. Ansible
 # NEVER generates gnoland secrets — this only asserts they already exist
 # (operator runs `gnoland secrets init` manually).
+#
+# Once consensus.key exists the reslice is done (creates: below) and the
+# key file may be gone: roles/gnosupervisor refuses the automatic switch of a
+# validator while it is there (a release without tmkms_listener would sign
+# with it). Only a missing key file with no consensus.key fails.
 - name: Check whether validator secrets already exist (uds mode)
   ansible.builtin.stat:
     path: "{{ tmkms_node_secrets_dir }}/priv_validator_key.json"
   register: _tmkms_priv_validator_key
   when: tmkms_connection_mode == "uds"
 
+- name: Check whether the consensus key is already resliced (uds mode)
+  ansible.builtin.stat:
+    path: "{{ tmkms_remote_dir }}/secrets/consensus.key"
+  register: _tmkms_consensus_key
+  when: tmkms_connection_mode == "uds"
+
 - name: Fail if validator secrets are missing (uds mode)
   ansible.builtin.assert:
     that:
-      - _tmkms_priv_validator_key.stat.exists
+      - _tmkms_priv_validator_key.stat.exists or _tmkms_consensus_key.stat.exists
     fail_msg: |
       {{ tmkms_node_secrets_dir }}/priv_validator_key.json not found.
       Ansible never generates gnoland secrets: run this manually on the
@@ -136,6 +147,7 @@
 # tmkms signs ed25519 only, and gno >= v1.9.0 generates secp256k1 by default.
 # Checked on every run (not under creates:), so a key of another type fails
 # the play even when an older run already wrote a consensus.key from it.
+# Skipped once the key file is removed after the reslice (checked then).
 - name: Assert the validator key is ed25519 (uds mode)
   ansible.builtin.command:
     argv:
@@ -146,7 +158,7 @@
   register: _tmkms_key_type
   changed_when: false
   failed_when: _tmkms_key_type.rc != 0
-  when: tmkms_connection_mode == "uds"
+  when: tmkms_connection_mode == "uds" and _tmkms_priv_validator_key.stat.exists
 
 # uds mode reslice: gnoland stores base64 of the 64-byte seed‖pubkey;
 # softsign wants base64 of just the 32-byte seed. Idempotent (creates:) so an

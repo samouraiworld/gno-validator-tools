@@ -841,13 +841,16 @@
         _found: "{{ _gnosupervisor_val_localkey.results | selectattr('stat.exists') | map(attribute='item') | list }}"
       ansible.builtin.assert:
         that:
+          # A file name in the secrets dir: a subdir could be a link the
+          # host resolves elsewhere than the container.
+          - _ls is not search('/')
           - _ls is not search('(^|/)\.\.(/|$)')
           - _found | length == 0
         fail_msg: >-
           {{ _gnosupervisor_n.dir }} {{ _gnosupervisor_n.service }}:
           prepare_only: false needs no local validator key in the data dir
           ({{ _found | join(', ') if _found | length > 0
-              else 'consensus.priv_validator.local_signer may not hold ".."' }}).
+              else 'consensus.priv_validator.local_signer must be a file name, without "/" or ".."' }}).
           A new release that does not know tmkms_listener would sign with it,
           out of tmkms's sight. Check that tmkms/secrets/consensus.key is
           backed up (TMKMS.md), remove the file, then run again; or set

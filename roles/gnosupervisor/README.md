@@ -661,9 +661,11 @@ switch or a restore.
   (`gno-snapshot.*`, `gno-autoheal-check.*`, `snapshot.sh`, `autoheal.sh`,
   `restore.sh`, `check-stuck.sh`): instantiated units and cron jobs are not
   seen.
-- The validator keeps `priv_validator_key.json` in its data dir, because the
-  signer's setup reads it there. The signer guard checks `config.toml` only
-  when the role runs.
+- A prepare-only validator may keep `priv_validator_key.json` in its data
+  dir (`setup-tmkms.yml` reslices `consensus.key` from it). With
+  `prepare_only: false` it must be gone (see "Not supported yet");
+  `setup-tmkms.yml` accepts that once `consensus.key` exists. The signer
+  guard checks `config.toml` only when the role runs.
 
 - After any run of roles/autoheal (`install-autoheal.yml`), run
   `install-gnosupervisor.yml` again on that host: roles/autoheal installs the
