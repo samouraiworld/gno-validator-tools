@@ -46,9 +46,10 @@ Per host (`gnosupervisor_enabled: true` and `gnosupervisor_nodes`):
      `skip_upgrade_height = 0`, RPC on TCP port 26657;
    - admits a validator only under the conditions of "Not supported yet"
      (admission checks at each run, not a runtime interlock):
-     `heal: false`, `prepare_only: true`, `snapshot_restore: false`, no
-     snapshot, autoheal or restore script in its dir, no snapshot or autoheal
-     unit on the host, and exactly one external signer in its `config.toml`;
+     `heal: false`, `snapshot_restore: false`, no snapshot, autoheal or
+     restore script in its dir, no snapshot or autoheal unit on the host,
+     exactly one external signer in its `config.toml`, and `prepare_only:
+     true` unless that signer is tmkms;
    - refuses a node declared `sentry` or `snapshotter` that signs, whatever
      its labels say: its `config.toml` sets a remote signer
      (`consensus.priv_validator.remote_signer.server_address`, or
@@ -313,7 +314,7 @@ Keys of a `gnosupervisor_nodes` entry:
 | `role` | required | `sentry`, `snapshotter` or `validator`; `validator` exactly for the `validator` service |
 | `state` | `present` | `absent`: back to the plain setup |
 | `data_dir` | `<dir>/gnoland-data` | in `compose/validator-sentry-tmkms/`: `<dir>/sentry/gnoland-data` or `<dir>/validator/gnoland-data`; one node per data dir |
-| `prepare_only` | `true` | at a halt, prepare and stop; the operator switches; `false` on the autoheal timer's node needs `heal: true` |
+| `prepare_only` | `true` | at a halt, prepare and stop; the operator switches; `false` on the autoheal timer's node needs `heal: true`; `false` on a validator needs tmkms as its signer (see "Not supported yet") |
 | `heal` | `false` | the supervisor restarts the node when it is stuck; retires the autoheal units if they heal this node |
 | `snapshot_restore` | `false` | sentry with `heal: true` only: restore a snapshot when a restart does not unstick the node |
 | `snapshot_source` | `""` | `https://` URL of the snapshots (host, port, path); empty: the supervisor's default, `https://snapshots.gno.land` |
@@ -413,6 +414,11 @@ the node past a halt its ledger does not know.
    layout and `signer_socket_dir` if its signer's socket dir is mounted, in
    prepare-only, under the conditions of "Not supported yet" below. The
    supervisor never starts or stops tmkms.
+6. **Automatic switch on the validator** (`prepare_only: false`), tmkms
+   only, once one halt went well with the validator in prepare-only and the
+   sentry switching by itself. Heal and snapshot restore stay off. At the
+   halt the validator switches on its own, as the sentry does: watch the
+   alerts of both (see the dir's `README.md`, "Update at a voted halt").
 
 Each step:
 
@@ -433,9 +439,20 @@ and the reason. These are admission checks, run at each playbook run, not a
 runtime interlock: they do not prove that the validator cannot sign twice,
 and nothing stops a change made on the host after the run.
 
-- `heal: false`, `prepare_only: true` and `snapshot_restore: false`: the
-  supervisor never restarts, restores or switches it on its own; at a halt it
-  stops and the operator switches.
+- `heal: false` and `snapshot_restore: false`: the supervisor never restarts
+  or restores it on its own.
+- `prepare_only: true` (at a halt it stops and the operator switches), unless
+  its signer is tmkms. With tmkms, `prepare_only: false` lets the supervisor
+  switch it on its own at a voted halt: it stops the old gnoland and starts
+  the new release at the same height, through the same signer, as the
+  operator's `switch` and `up -d` do. tmkms keeps the last height, round and
+  step it signed in its state file (`state_file`), shared by all its
+  connections, and refuses a second signature at the same place, across its
+  restarts and while an old gnoland is still connected. gnokms signs the
+  bytes it gets; the only check is the `priv_validator_state.json` inside
+  each gnoland process, so a gnokms validator stays prepare-only. tmkms
+  writes its state file without fsync, and an old copy put back (a restore)
+  voids the check: never restore it (`TMKMS.md`).
 - No `snapshot.sh`, `autoheal.sh`, `restore.sh` or `check-stuck.sh` in its dir
   (roles/snapshotter, roles/autoheal; on a shared dir that includes the
   sentry's autoheal), and no `gno-snapshot` or `gno-autoheal-check` timer or

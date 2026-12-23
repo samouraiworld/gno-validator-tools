@@ -117,6 +117,24 @@ restart the stopped node every hour.
 {% for n in auto %}`{{ n.service }}`{{ ', ' if not loop.last }}{% endfor %}: not prepare-only, {{ 'it switches' if auto | length == 1 else 'they switch' }}
 at the halt by {{ 'itself' if auto | length == 1 else 'themselves' }} (alerts `switching`, `switch-started`, `switch-done`). Only
 watch the alerts.
+{% for n in auto if n.role == 'validator' %}
+
+`{{ n.service }}` is a validator that switches by itself (its signer is tmkms,
+which refuses a second signature at the same height, round and step). At the
+halt its supervisor stops the old gnoland and starts the new release, as
+`switch` and `up -d` would. Watch:
+
+```bash
+docker compose logs -f {{ n.service }} | grep '"alert"'   # switching, then switch-started (Ctrl-C)
+```
+
+Then check that it signs again: the node first loads its store (minutes on a
+large chain), then waits for tmkms to connect. No `validator-down` or
+`validator-missing-signatures` alert may follow `switch-started`; check the
+tmkms logs (`attempted double sign` there means tmkms refused a vote: tell
+the team, never touch its state file) and the missed blocks on your
+monitoring. It needs no command; on `switch-failed`, see below.
+{% endfor %}
 {% endif %}
 {% if prepared | length > 0 %}
 

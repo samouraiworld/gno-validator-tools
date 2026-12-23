@@ -338,11 +338,12 @@
 # restore scripts (README.md "Not supported yet"). These are admission checks,
 # run at each playbook run, not a runtime interlock. A validator is accepted
 # only where nothing found by them can act on it without that lock: the supervisor neither
-# heals nor restores it and never switches it on its own (prepare-only), no
-# snapshot, autoheal or restore script sits in its dir, and no snapshot or
-# autoheal unit exists on the host at all (installed, loaded, or parked by
-# this role: the role puts parked units back). Its config.toml must also
-# sign through exactly one external signer (checked below with the node's
+# heals nor restores it, no snapshot, autoheal or restore script sits in its
+# dir, and no snapshot or autoheal unit exists on the host at all (installed,
+# loaded, or parked by this role: the role puts parked units back). Its
+# config.toml must also sign through exactly one external signer, and the
+# supervisor switches it on its own at a voted halt (prepare_only: false)
+# only when that signer is tmkms (both checked below with the node's
 # files). gnosupervisor_allow_unguarded lifts all of it (tests only).
 #
 # The units act host-wide: they are refused at every node's run while a
@@ -373,17 +374,18 @@
     - _gnosupervisor_n.state == 'present'
     - _gnosupervisor_n.role == 'validator' or _gnosupervisor_host_validator | bool
   block:
-    - name: Refuse heal, snapshot restore or the automatic switch on a validator
+    # The automatic switch (prepare_only: false) is checked with the
+    # validator's signer, below ("Refuse the automatic switch ...").
+    - name: Refuse heal or snapshot restore on a validator
       when: _gnosupervisor_n.role == 'validator'
       ansible.builtin.assert:
         that:
           - not _gnosupervisor_n.heal
-          - _gnosupervisor_n.prepare_only
           - not _gnosupervisor_n.snapshot_restore
         fail_msg: >-
           {{ _gnosupervisor_n.dir }} {{ _gnosupervisor_n.service }}: a validator
-          needs heal: false, prepare_only: true and snapshot_restore: false (no
-          lock is shared yet with the supervisor's heal and switch; see
+          needs heal: false and snapshot_restore: false (no lock is shared yet
+          with the supervisor's heal and restore; see
           roles/gnosupervisor/README.md "Not supported yet").
 
     # roles/snapshotter puts snapshot.sh and restore.sh in its dir,
@@ -777,6 +779,34 @@
           consensus.priv_validator.remote_signer.server_address (gnokms) and
           consensus.priv_validator.tmkms_listener.listen_addr (tmkms), set to
           an address (not empty, not "none").
+      when:
+        - _gnosupervisor_n.role == 'validator'
+        - not gnosupervisor_allow_unguarded | bool
+
+    # At a voted halt the supervisor stops the old gnoland and starts the new
+    # release at the same height, signing through the same signer. tmkms
+    # checks every signature against the last height/round/step it signed,
+    # kept in its state file and shared by all its connections: it refuses a
+    # second vote at the same place, across its restarts and while an old
+    # gnoland is still connected. gnokms signs whatever bytes it gets; the
+    # only check is the state file inside each gnoland process. So the
+    # automatic switch is for a tmkms validator only; any other stays
+    # prepare-only (the operator switches).
+    - name: Refuse the automatic switch on a validator that does not sign through tmkms
+      vars:
+        _signers: "{{ (_gnosupervisor_val_signer.stdout | from_json).signers }}"
+      ansible.builtin.assert:
+        that:
+          - _gnosupervisor_n.prepare_only or _signers == ['tmkms_listener']
+        fail_msg: >-
+          {{ _gnosupervisor_n.dir }} {{ _gnosupervisor_n.service }}:
+          prepare_only: false (the supervisor switches the validator on its own
+          at a voted halt) needs tmkms as its signer
+          (consensus.priv_validator.tmkms_listener.listen_addr); config.toml
+          signs through {{ _signers | join(' and ') }}. tmkms refuses a second
+          signature at the same height, round and step; gnokms does not. Set
+          prepare_only: true for this validator (see
+          roles/gnosupervisor/README.md "Not supported yet").
       when:
         - _gnosupervisor_n.role == 'validator'
         - not gnosupervisor_allow_unguarded | bool

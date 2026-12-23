@@ -67,9 +67,10 @@ gnosupervisor_state_dir: "/var/lib/gnosupervisor"
 gnosupervisor_recreate: true
 
 # A validator runs only under conditions that keep anything else from acting
-# on it without a lock (heal: false, prepare_only: true, no snapshot or
-# autoheal script or unit, exactly one external signer: README.md "Not
-# supported yet"). true lifts them all. Only for tests on a throwaway host.
+# on it without a lock (heal: false, snapshot_restore: false, no snapshot or
+# autoheal script or unit, exactly one external signer, prepare_only: true
+# unless that signer is tmkms: README.md "Not supported yet"). true lifts
+# them all. Only for tests on a throwaway host.
 gnosupervisor_allow_unguarded: false
 
 # A validator whose config.toml names a tcp:// signer address that is not
@@ -117,7 +118,8 @@ gnosupervisor_gnoland_args:
 #   prepare_only   true: at a live halt, prepare the release and stop the node;
 #                  the operator switches (gnosupervisor switch). false on the node
 #                  the Ansible autoheal timer heals needs heal: true (that timer
-#                  would restore a node waiting at a halt for 2/3 to switch)
+#                  would restore a node waiting at a halt for 2/3 to switch);
+#                  false on a validator needs tmkms as its signer
 #   heal           true: the supervisor restarts the node when stuck; retires
 #                  this host's Ansible autoheal units if they heal this node
 #   snapshot_restore  sentry with heal only: when a restart does not unstick
