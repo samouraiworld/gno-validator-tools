@@ -243,8 +243,11 @@ supervisor itself keeps running and alerts `operator-hold` (no
 past maintenance, proves nothing) and no `gnoland start` process left in the
 container. The wait below checks both, from the time taken before the hold,
 and prints `out` only when every check worked (a docker error keeps it
-waiting). A failed `hold` command stops the paste there: no wait, no `out`. On a node that was already held, the next `operator-hold` alert
-can take up to 30 minutes (lasting alerts repeat every 30 minutes).
+waiting). A failed `hold` command stops the chain: no wait, no `out`. On a
+node that was already held, the next `operator-hold` alert can take up to
+30 minutes (lasting alerts repeat every 30 minutes). Never set the hold
+while a run of the role is in progress on this host: a hold set during its
+recreate may not be seen by it.
 {% for n in nodes %}
 
 ```bash

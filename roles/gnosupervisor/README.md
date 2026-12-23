@@ -582,27 +582,27 @@ switch or a restore.
     for it (compose may recreate on what no file shows, such as a new image
     behind the same tag), and a run that changes its files is refused, with
     `gnosupervisor_recreate: false` too (the next compose up would start
-    gnoland). The run says the container was left as it is; only its
-    process list is checked (next item), before that refusal;
+    gnoland). Its container, running or not, is killed with restart policy
+    `no` (that image would start gnoland at its next restart), before that
+    refusal too, and the run fails;
   - a node held after the recreate whose supervisor logs `starting gnoland`
     (held before the recreate, or held since on an image without a v0.3.0
     or later label) is killed at once after its restart policy is set to
     `no` (a stop or a kill alone comes back at the next start of dockerd),
     and the run fails; the rescue keeps the files, leaves the container
-    stopped and the paused timers off. A held node whose container is left
-    as it is (see above) and runs a gnoland process, or whose process list
-    cannot be read, is killed the same way, also when the run then refuses
-    its files;
+    stopped and the paused timers off;
   - a run that fails once compose up started on a node that is now held
     keeps the new files, the new ledger copy and the container (the previous
     ones may ignore the hold), and says so. It contains that node as above
-    first: killed if its new files run an image without a v0.3.0 or later
-    label (the hold was set during the run), or if it was held before the
-    recreate and is not shown to keep gnoland stopped (it logged `starting
-    gnoland`, runs a gnoland process, has logged no `operator-hold` alert
-    since its start yet, or docker cannot tell). The
-    autoheal units stay retired and the paused timers stay off for a held
-    node. A run refused before compose up
+    first: killed if its container (compose up may have failed before the
+    recreate) has no v0.3.0 or later label, or if it was held before the
+    recreate and is not shown to keep gnoland stopped (`starting gnoland`
+    logged since this run recreated it, a gnoland process, no `operator-hold`
+    alert since its start yet, or docker cannot tell). The autoheal units
+    stay retired for a held node. After a kill the paused timers stay
+    stopped but enabled (the run names them, and they start again at the
+    next boot: disable them until the hold is lifted); the next run resumes
+    them. A run refused before compose up
     puts the previous files back on disk and leaves the container alone;
   - `gnosupervisor_webhook_url` with a published image labelled below v0.3.0
     is refused before any change.
@@ -615,7 +615,7 @@ switch or a restore.
   stale hold file by hand.
 
   A hold set in the seconds between the check and the recreate is not
-  caught. The checks read the data dir the inventory names (`data_dir`). With
+  caught (the operator README says never to set it during a run). The checks read the data dir the inventory names (`data_dir`). With
   `gnosupervisor_recreate: false`, a rollback removes the block without a
   recreate: check that `gnosupervisor.hold` is gone before you run
   `docker compose up` by hand.
