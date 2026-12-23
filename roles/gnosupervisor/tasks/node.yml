@@ -1512,7 +1512,7 @@
           {%- endfor -%}
           {%- set my_mode = _svcs[_me].network_mode | default('', true) | string -%}
           {%- if not _loopback | bool and my_mode == 'bridge' -%}
-          {%- set _ = out.append(_me ~ ' (network_mode bridge: Docker\'s default bridge, shared by every container)') -%}
+          {%- set _ = out.append(_me ~ " (network_mode bridge: Docker's default bridge, shared by every container)") -%}
           {%- endif -%}
           {%- if not _loopback | bool and ns.ext | length > 0 -%}
           {%- set _ = out.append(_me ~ ' (external or named network ' ~ ns.ext | unique | join(', ') ~ ', other projects can join it)') -%}
@@ -1548,7 +1548,7 @@
           {%- endfor -%}
           {%- set shared = tn.r | select('in', ns.r) | unique | list -%}
           {%- if t.n == _me -%}
-          {%- set _ = out.append(name ~ ' (in the validator\'s network namespace)') -%}
+          {%- set _ = out.append(name ~ " (in the validator's network namespace)") -%}
           {%- elif t.mode.startswith('container:') or t.mode.startswith('service:') -%}
           {%- set _ = out.append(name ~ ' (network_mode ' ~ t.mode ~ ')') -%}
           {%- elif not _loopback | bool and t.mode == 'host' -%}
@@ -2348,16 +2348,16 @@
           {{ _gnosupervisor_n.dir }} {{ _gnosupervisor_n.service }}:
           task "{{ ansible_failed_task.name | default('?') }}" failed
           ({{ ansible_failed_result.msg | default('', true) | truncate(200) }})
-          {{ ('(GNOLAND MAY RUN UNDER THE OPERATOR\'S HOLD: the container could not be killed; run docker update'
+          {{ ("(GNOLAND MAY RUN UNDER THE OPERATOR'S HOLD: the container could not be killed; run docker update"
               ~ ' --restart=no, then docker kill, on it now, and check that no other node signs with its key)')
              if (_gnosupervisor_held_started | default(false) | bool and not _gnosupervisor_held_stopped | default(false) | bool)
              else ('(the container was killed and its restart policy set to no: its supervisor ran gnoland under the'
-              ~ ' operator\'s hold (' ~ _gnosupervisor_n.data_dir ~ '/gnosupervisor.hold); never start it while the hold'
+              ~ " operator's hold (" ~ _gnosupervisor_n.data_dir ~ '/gnosupervisor.hold); never start it while the hold'
               ~ ' is there, check at once that no other node signs with its key; the paused timers stay off; '
               ~ ('the new files were kept)' if _gnosupervisor_rescue_keep | default(false) | bool
                  else 'the files on disk are the ones it runs)'))
              if _gnosupervisor_held_stopped | default(false) | bool
-             else ('(the new files and the container were kept as they are: the node is under the operator\'s'
+             else ("(the new files and the container were kept as they are: the node is under the operator's"
               ~ ' hold (' ~ _gnosupervisor_n.data_dir ~ '/gnosupervisor.hold), which the previous files may'
               ~ ' ignore; fix the cause, then run again; lift the hold only once no other node signs with its key)')
              if _gnosupervisor_rescue_keep | default(false) | bool
@@ -2487,6 +2487,6 @@
          'Not recreated (gnosupervisor_recreate: false): run docker compose up -d --no-deps '
          ~ _gnosupervisor_n.service ~ ' in ' ~ _gnosupervisor_n.dir ~ ', then the playbook again with recreate on.'
          ~ (' Before that, check that ' ~ _gnosupervisor_n.data_dir ~ '/gnosupervisor.hold does not exist:'
-            ~ ' the plain image ignores the operator\'s hold.' if _gnosupervisor_n.state == 'absent'
+            ~ " the plain image ignores the operator's hold." if _gnosupervisor_n.state == 'absent'
             else (' Not while ' ~ _gnosupervisor_n.data_dir ~ '/gnosupervisor.hold exists, unless '
-                  ~ _gnosupervisor_image_ref ~ ' is v0.3.0 or later: an older supervisor ignores the operator\'s hold.')) }}
+                  ~ _gnosupervisor_image_ref ~ " is v0.3.0 or later: an older supervisor ignores the operator's hold.")) }}
