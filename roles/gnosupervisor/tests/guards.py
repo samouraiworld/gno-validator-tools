@@ -337,6 +337,7 @@ TOML_CASES = {
                             '[consensus.priv_validator.tmkms_listener]\nlisten_addr = "unix:///r/s"\n', 0, "k.json"),
     "local_signer twice": ('[consensus.priv_validator]\nlocal_signer = "a"\nLOCAL_SIGNER = "b"\n', 1, None),
     "local_signer empty": ('[consensus.priv_validator]\nlocal_signer = ""\n', 1, None),
+    "local_signer not a string": ('[consensus.priv_validator]\nlocal_signer = 5\n', 1, None),
 }
 
 
@@ -365,15 +366,29 @@ KEYFILES = {
     "own name, no file": (["other.json"], "k.json", False, False),
     "default file, prepare-only": (["priv_validator_key.json"], "priv_validator_key.json", True, False),
     "dangling link": (["@priv_validator_key.json"], "priv_validator_key.json", False, True),
+    "own name in upper case, default file": (["priv_validator_key.json"], "PRIV_VALIDATOR_KEY.JSON",
+                                             False, True),
+    # secrets/ is a link to an empty dir: what the host sees through it is
+    # not what the container sees.
+    "secrets dir a link": (None, "priv_validator_key.json", False, True),
+    "secrets dir a link, prepare-only": (None, "priv_validator_key.json", True, False),
 }
 KEYDIR = tempfile.mkdtemp(prefix="gnosupervisor-guards-")
 stat_task = find(doc, "Look for the validator's local key file")
 key_task = find(doc, AUTO_KEY)
+dir_stat_task = find(doc, "Look at the validator's secrets dir")
+dir_task = find(doc, "Refuse the automatic switch on a validator whose secrets dir is a link")
 
 
 def keyfile_task(i, name, files, local_signer, prepare_only, refused):
     data = os.path.join(KEYDIR, str(i))
-    os.makedirs(os.path.join(data, "secrets"))
+    if files is None:
+        os.makedirs(os.path.join(KEYDIR, str(i) + "-elsewhere"))
+        os.makedirs(data)
+        os.symlink(os.path.join(KEYDIR, str(i) + "-elsewhere"), os.path.join(data, "secrets"))
+        files = []
+    else:
+        os.makedirs(os.path.join(data, "secrets"))
     for f in files:
         if f.startswith("@"):
             os.symlink("/nowhere/at/all", os.path.join(data, "secrets", f[1:]))
@@ -386,7 +401,7 @@ def keyfile_task(i, name, files, local_signer, prepare_only, refused):
          "gnosupervisor_allow_unguarded": False}
     return [
         {"name": "keyfile: " + name, "vars": v, "block": [
-            stat_task, key_task,
+            stat_task, dir_stat_task, dir_task, key_task,
             {"ansible.builtin.set_fact": {"_keyfile_refused": False}}],
          "rescue": [{"ansible.builtin.set_fact": {"_keyfile_refused": True}}]},
         {"name": "keyfile result: " + name, "ansible.builtin.assert": {

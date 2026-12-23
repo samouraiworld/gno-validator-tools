@@ -828,8 +828,37 @@
         follow: false
         get_checksum: false
       loop: "{{ [_gnosupervisor_n.data_dir ~ '/secrets/' ~ (_ls | regex_replace('^/+', '')),
-                 _gnosupervisor_n.data_dir ~ '/secrets/priv_validator_key.json'] | unique }}"
+                 _gnosupervisor_n.data_dir ~ '/secrets/priv_validator_key.json']
+              | unique(case_sensitive=true) }}"
       register: _gnosupervisor_val_localkey
+      when:
+        - _gnosupervisor_n.role == 'validator'
+        - not _gnosupervisor_n.prepare_only
+        - not gnosupervisor_allow_unguarded | bool
+
+    # The stat above does not follow the key file, but it follows the
+    # secrets dir: a link there points the host at another dir than the
+    # container sees, so the check would look at the wrong files.
+    - name: Look at the validator's secrets dir
+      ansible.builtin.stat:
+        path: "{{ _gnosupervisor_n.data_dir }}/secrets"
+        follow: false
+        get_checksum: false
+      register: _gnosupervisor_val_secretsdir
+      when:
+        - _gnosupervisor_n.role == 'validator'
+        - not _gnosupervisor_n.prepare_only
+        - not gnosupervisor_allow_unguarded | bool
+
+    - name: Refuse the automatic switch on a validator whose secrets dir is a link
+      ansible.builtin.assert:
+        that:
+          - not _gnosupervisor_val_secretsdir.stat.exists or _gnosupervisor_val_secretsdir.stat.isdir
+        fail_msg: >-
+          {{ _gnosupervisor_n.dir }} {{ _gnosupervisor_n.service }}:
+          prepare_only: false needs {{ _gnosupervisor_n.data_dir }}/secrets
+          to be a plain directory, not a link or a file: the check for a
+          local validator key could not see what the container sees.
       when:
         - _gnosupervisor_n.role == 'validator'
         - not _gnosupervisor_n.prepare_only

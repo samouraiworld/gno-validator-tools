@@ -510,7 +510,11 @@ Procedure (rehearsed on the devnet: `make gnokms-import`, `make switch-to-gnokms
    tmkms only): set `prepare_only: true` for the validator in the inventory
    and run `install-gnosupervisor.yml` first. The role reads the signer at
    each run only; a validator moved to gnokms by hand would keep switching
-   on its own at the next halt.
+   on its own at the next halt. Then check that the running container
+   has the flag: `docker inspect <validator container> --format '{{.Args}}'`
+   shows `--prepare-only`. With `gnosupervisor_recreate: false` the run only
+   stages the files and does not recreate the container; run
+   `docker compose up -d` in the node's dir yourself.
 1. Import the key: build `tools/gnokms-import-key` against the gno version the
    node runs, then
    `gnokms-import-key -tmkms-key consensus.key -expect-address <g1 validator address> -home <keybase>`.
@@ -528,7 +532,12 @@ Procedure (rehearsed on the devnet: `make gnokms-import`, `make switch-to-gnokms
    temporary file, `sync` it, rename it into place, then `sync` the directory,
    so a power cut cannot bring the old file back.
 5. In `.env`: empty `TMKMS_*`, set `GNOKMS_SERVER_ADDR` (and
-   `GNOKMS_AUTHORIZED_KEYS` on TCP). Start gnokms
+   `GNOKMS_AUTHORIZED_KEYS` on TCP). Under gnosupervisor the override
+   replaces `/entrypoint.sh`, so `.env` does not reach `config.toml`: edit
+   `gnoland-data/config/config.toml` yourself (empty
+   `consensus.priv_validator.tmkms_listener.*`, set
+   `consensus.priv_validator.remote_signer.server_address`), or roll the role
+   back (`state: absent`) first. Start gnokms
    (`gnokms gnokey <key> -home <keybase> -listener <addr> -insecure-password-stdin < <password file>`),
    then the validator.
 6. Check: the start log shows the remote signer, our address precommits in each

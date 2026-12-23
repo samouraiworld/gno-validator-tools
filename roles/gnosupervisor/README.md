@@ -468,6 +468,9 @@ and nothing stops a change made on the host after the run.
   and survives a crash (tmkms renames a temp file without fsync: keep
   `tmkms/secrets` on a journaled file system). The check also rests on the
   height, round, step and block gnoland's `tmkms_listener` sends tmkms.
+  `tmkms_listener` is a wire protocol other signers speak too (Horcrux, for
+  example): the `config.toml` check shows which protocol gnoland uses, not
+  which program answers. The remote end must be tmkms.
 - The signer is read at each playbook run, not at the switch. Before moving
   a validator to another signer (gnokms, `TMKMS.md` §11), set
   `prepare_only: true` and run the playbook first.
