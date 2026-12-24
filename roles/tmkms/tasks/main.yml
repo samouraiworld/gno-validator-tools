@@ -144,10 +144,14 @@
     dest: "{{ tmkms_remote_dir }}/tmkms.toml"
     mode: "0600"
 
-# Once the validator key file is removed (the automatic switch needs it
-# gone), consensus.key is the only copy on the host: it must be a regular
-# file that decodes to a 32-byte seed, like the reslice below writes it.
-- name: Decode the consensus key when the validator key file is gone (uds mode)
+# consensus.key alone on this host: always in tcp mode (the signer host has
+# no priv_validator_key.json), and in uds mode once the validator key file
+# is removed (roles/gnosupervisor needs it gone for the automatic switch).
+# It is then the only copy here: it must be a regular file that decodes to
+# a 32-byte seed, like the reslice below writes it.
+- name: Decode the consensus key when it is the only key on the host
+  vars:
+    _ck: "{{ _tmkms_consensus_key_tcp if tmkms_connection_mode == 'tcp' else _tmkms_consensus_key }}"
   ansible.builtin.shell:
     cmd: |
       set -euo pipefail
@@ -159,25 +163,26 @@
   # Read only: run it in --check too, or the assert below sees no output.
   check_mode: false
   when:
-    - tmkms_connection_mode == "uds"
-    - not _tmkms_priv_validator_key.stat.exists
+    - tmkms_connection_mode == 'tcp' or not _tmkms_priv_validator_key.stat.exists
     # A FIFO or a device would block the read: the assert refuses it.
-    - _tmkms_consensus_key.stat.isreg
+    - _ck.stat.isreg
 
-- name: Fail if the consensus key is not a 32-byte seed in a regular file (uds mode)
+- name: Fail if the consensus key is not a 32-byte seed in a regular file
+  vars:
+    _ck: "{{ _tmkms_consensus_key_tcp if tmkms_connection_mode == 'tcp' else _tmkms_consensus_key }}"
   ansible.builtin.assert:
     that:
-      - _tmkms_consensus_key.stat.isreg
+      - _ck.stat.isreg
       - _tmkms_consensus_key_len.rc == 0
       - _tmkms_consensus_key_len.stdout | trim == '32'
     fail_msg: >-
-      {{ tmkms_node_secrets_dir }}/priv_validator_key.json is gone, so
-      {{ tmkms_remote_dir }}/secrets/consensus.key is the only key on the host,
+      {{ tmkms_remote_dir }}/secrets/consensus.key is the only key on this
+      host ({{ 'tcp signer host' if tmkms_connection_mode == 'tcp'
+               else tmkms_node_secrets_dir ~ '/priv_validator_key.json is gone' }}),
       and it is not a regular file holding the base64 of a 32-byte seed.
       Restore it from the backup (TMKMS.md) before running again.
   when:
-    - tmkms_connection_mode == "uds"
-    - not _tmkms_priv_validator_key.stat.exists
+    - tmkms_connection_mode == 'tcp' or not _tmkms_priv_validator_key.stat.exists
 
 # tmkms signs ed25519 only, and gno >= v1.9.0 generates secp256k1 by default.
 # Checked on every run (not under creates:), so a key of another type fails

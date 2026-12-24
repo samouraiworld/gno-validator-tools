@@ -458,8 +458,10 @@ and nothing stops a change made on the host after the run.
   release that does not know `tmkms_listener` ignores it and signs with that
   file, out of tmkms's sight; without the file it makes a random key that is
   not in the validator set, so the node stops signing instead of signing
-  twice. Check that `tmkms/secrets/consensus.key` is backed up (`TMKMS.md`),
-  then remove the file.
+  twice. Check that `tmkms/secrets/consensus.key` (on the signer host in
+  tcp mode) is backed up (`TMKMS.md`), then remove the file. `secrets` must
+  be a plain directory, not a link: through a link the host would check
+  other files than the container uses.
 - What the role cannot see, and the operator keeps true: exactly one tmkms
   process holds this key, anywhere (a second one, a leftover sidecar after a
   move to two hosts or a copy on the signer host, has a state file of its

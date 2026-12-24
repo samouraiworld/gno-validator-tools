@@ -226,7 +226,10 @@ is safely backed up out-of-band:
 The reslice task is `creates:`-guarded on `tmkms/secrets/consensus.key`, so
 re-running the role **never** silently rotates the key. To force a refresh
 from the *same* `priv_validator_key.json` (e.g. after fixing a corrupted
-`consensus.key`):
+`consensus.key`), and only while `gnoland-data/secrets/priv_validator_key.json`
+is still there: the automatic switch under gnosupervisor needs that file
+removed, and `consensus.key` is then the only copy on the host. Without it,
+restore `consensus.key` from the backup (§6) instead of removing it.
 
 ```bash
 rm /root/<gno_dir>/tmkms/secrets/consensus.key
