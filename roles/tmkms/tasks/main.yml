@@ -151,14 +151,18 @@
   ansible.builtin.shell:
     cmd: |
       set -euo pipefail
-      base64 -d "{{ tmkms_remote_dir }}/secrets/consensus.key" | wc -c
+      base64 -d {{ (tmkms_remote_dir ~ '/secrets/consensus.key') | quote }} | wc -c
     executable: /bin/bash
   register: _tmkms_consensus_key_len
   changed_when: false
   failed_when: false
+  # Read only: run it in --check too, or the assert below sees no output.
+  check_mode: false
   when:
     - tmkms_connection_mode == "uds"
     - not _tmkms_priv_validator_key.stat.exists
+    # A FIFO or a device would block the read: the assert refuses it.
+    - _tmkms_consensus_key.stat.isreg
 
 - name: Fail if the consensus key is not a 32-byte seed in a regular file (uds mode)
   ansible.builtin.assert:

@@ -514,7 +514,8 @@ Procedure (rehearsed on the devnet: `make gnokms-import`, `make switch-to-gnokms
    has the flag: `docker inspect <validator container> --format '{{.Args}}'`
    shows `--prepare-only`. With `gnosupervisor_recreate: false` the run only
    stages the files and does not recreate the container; run
-   `docker compose up -d` in the node's dir yourself.
+   `docker compose up -d` in the node's dir yourself. Go on to step 1 only
+   once `--prepare-only` is there.
 1. Import the key: build `tools/gnokms-import-key` against the gno version the
    node runs, then
    `gnokms-import-key -tmkms-key consensus.key -expect-address <g1 validator address> -home <keybase>`.
@@ -536,8 +537,10 @@ Procedure (rehearsed on the devnet: `make gnokms-import`, `make switch-to-gnokms
    replaces `/entrypoint.sh`, so `.env` does not reach `config.toml`: edit
    `gnoland-data/config/config.toml` yourself (empty
    `consensus.priv_validator.tmkms_listener.*`, set
-   `consensus.priv_validator.remote_signer.server_address`), or roll the role
-   back (`state: absent`) first. Start gnokms
+   `consensus.priv_validator.remote_signer.server_address`, and on TCP
+   `consensus.priv_validator.remote_signer.tcp_authorized_keys` to the
+   `GNOKMS_AUTHORIZED_KEYS` value), or roll the role back (`state: absent`)
+   first. Start gnokms
    (`gnokms gnokey <key> -home <keybase> -listener <addr> -insecure-password-stdin < <password file>`),
    then the validator.
 6. Check: the start log shows the remote signer, our address precommits in each
@@ -549,7 +552,9 @@ Procedure (rehearsed on the devnet: `make gnokms-import`, `make switch-to-gnokms
 Rollback: stop gnokms and the validator, write tmkms's `consensus_state.json`
 from the node's `priv_validator_state.json` as
 `{"height": "<node height>", "round": "<node round>", "step": 2, "block_id": {"hash": "<64 x F>", "parts": {"total": 1, "hash": "<64 x F>"}}}`,
-restore the `TMKMS_*` values, start tmkms then the validator. The placeholder
+restore the `TMKMS_*` values (under gnosupervisor, in `config.toml`: empty
+`consensus.priv_validator.remote_signer.*` and set the `tmkms_listener` fields
+back, as in step 5), start tmkms then the validator. The placeholder
 `block_id` matches no real block, so tmkms refuses both a block vote and a nil
 vote at that height and round; with `"block_id": null` it would accept a nil
 precommit there. In both directions, never write a state that is behind the

@@ -372,6 +372,8 @@ KEYFILES = {
     # not what the container sees.
     "secrets dir a link": (None, "priv_validator_key.json", False, True),
     "secrets dir a link, prepare-only": (None, "priv_validator_key.json", True, False),
+    "no secrets dir": ("none", "priv_validator_key.json", False, False),
+    "secrets a regular file": ("file", "priv_validator_key.json", False, True),
 }
 KEYDIR = tempfile.mkdtemp(prefix="gnosupervisor-guards-")
 stat_task = find(doc, "Look for the validator's local key file")
@@ -386,6 +388,11 @@ def keyfile_task(i, name, files, local_signer, prepare_only, refused):
         os.makedirs(os.path.join(KEYDIR, str(i) + "-elsewhere"))
         os.makedirs(data)
         os.symlink(os.path.join(KEYDIR, str(i) + "-elsewhere"), os.path.join(data, "secrets"))
+        files = []
+    elif files in ("none", "file"):
+        os.makedirs(data)
+        if files == "file":
+            open(os.path.join(data, "secrets"), "w").close()
         files = []
     else:
         os.makedirs(os.path.join(data, "secrets"))
