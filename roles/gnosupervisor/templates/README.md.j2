@@ -117,6 +117,29 @@ restart the stopped node every hour.
 {% for n in auto %}`{{ n.service }}`{{ ', ' if not loop.last }}{% endfor %}: not prepare-only, {{ 'it switches' if auto | length == 1 else 'they switch' }}
 at the halt by {{ 'itself' if auto | length == 1 else 'themselves' }} (alerts `switching`, `switch-started`, `switch-done`). Only
 watch the alerts.
+{% for n in auto if n.role == 'validator' %}
+
+`{{ n.service }}` is a validator that switches by itself (its signer is tmkms,
+which refuses a conflicting signature at a height, round and step it already
+signed). At the
+halt its supervisor stops the old gnoland and starts the new release, as
+`switch` and `up -d` would. Watch:
+
+```bash
+docker compose logs -f {{ n.service }} | grep '"alert"'   # switching, then switch-started (Ctrl-C)
+```
+
+Then check that it signs again: the node first loads its store (minutes on a
+large chain), then waits for tmkms to connect. No `validator-down` or
+`validator-missing-signatures` alert may follow `switch-started`; check the
+tmkms logs (`attempted double sign` there means tmkms refused a vote: tell
+the team, never touch its state file) and the missed blocks on your
+monitoring. It needs no command; on `switch-failed`, see below.
+{% if prepared | length > 0 %}
+{% for p in prepared %}`{{ p.service }}`{{ ', ' if not loop.last }}{% endfor %} here {{ 'is' if prepared | length == 1 else 'are' }} prepare-only: switch {{ 'it' if prepared | length == 1 else 'them' }} at once (below).
+Until then `{{ n.service }}` runs the new release with no peer on it.
+{% endif %}
+{% endfor %}
 {% endif %}
 {% if prepared | length > 0 %}
 
@@ -150,6 +173,7 @@ for `switch-done`, which needs 2/3 of the voting power switched, ours included.{
 
 {% endif %}
 {% endfor %}
+{% endif %}
 
 The chain moves again only once 2/3 of the voting power has switched
 (`switch-done` on each node then): `switch-waiting` every 15 minutes until
@@ -164,14 +188,15 @@ Other alerts at a halt:
 
 - `halt-state-unknown`: the node stopped at the halt height before the
   supervisor confirmed it (a crash, a reboot). Check the chain's halt params
-  (`node:p:halt_height`, `node:p:halt_min_version`), then `switch` as above,
-  not `resume`.
+  (`node:p:halt_height`, `node:p:halt_min_version`), then, once
+  `docker compose ps -a` shows `Exited (3)`,
+  `docker compose run --rm --no-deps <service> switch --data-dir=/gnoroot/gnoland-data`
+  and `docker compose up -d --no-deps <service>`; not `resume`.
 - `halt-pause`: the vote set no release (a pause). No switch; once the network
   resumes, add `--continue-after-halt=<height>` to the node's `extra_args` in
   the inventory and run the playbook.
 - `halt-not-ready` at the halt: the node stays stopped until its release is
   verified. If it never is, roll back (below) and upgrade by hand.
-{% endif %}
 
 ## Rolling patch (no halt)
 

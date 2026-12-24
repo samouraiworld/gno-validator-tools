@@ -65,16 +65,27 @@
 # whose pubkey goes into genesis), which lives on this same host. Ansible
 # NEVER generates gnoland secrets — this only asserts they already exist
 # (operator runs `gnoland secrets init` manually).
+#
+# Once consensus.key exists the reslice is done (creates: below) and the
+# key file may be gone: roles/gnosupervisor refuses the automatic switch of a
+# validator while it is there (a release without tmkms_listener would sign
+# with it). Only a missing key file with no consensus.key fails.
 - name: Check whether validator secrets already exist (uds mode)
   ansible.builtin.stat:
     path: "{{ tmkms_node_secrets_dir }}/priv_validator_key.json"
   register: _tmkms_priv_validator_key
   when: tmkms_connection_mode == "uds"
 
+- name: Check whether the consensus key is already resliced (uds mode)
+  ansible.builtin.stat:
+    path: "{{ tmkms_remote_dir }}/secrets/consensus.key"
+  register: _tmkms_consensus_key
+  when: tmkms_connection_mode == "uds"
+
 - name: Fail if validator secrets are missing (uds mode)
   ansible.builtin.assert:
     that:
-      - _tmkms_priv_validator_key.stat.exists
+      - _tmkms_priv_validator_key.stat.exists or _tmkms_consensus_key.stat.exists
     fail_msg: |
       {{ tmkms_node_secrets_dir }}/priv_validator_key.json not found.
       Ansible never generates gnoland secrets: run this manually on the
@@ -133,9 +144,50 @@
     dest: "{{ tmkms_remote_dir }}/tmkms.toml"
     mode: "0600"
 
+# consensus.key alone on this host: always in tcp mode (the signer host has
+# no priv_validator_key.json), and in uds mode once the validator key file
+# is removed (roles/gnosupervisor needs it gone for the automatic switch).
+# It is then the only copy here: it must be a regular file that decodes to
+# a 32-byte seed, like the reslice below writes it.
+- name: Decode the consensus key when it is the only key on the host
+  vars:
+    _ck: "{{ _tmkms_consensus_key_tcp if tmkms_connection_mode == 'tcp' else _tmkms_consensus_key }}"
+  ansible.builtin.shell:
+    cmd: |
+      set -euo pipefail
+      base64 -d {{ (tmkms_remote_dir ~ '/secrets/consensus.key') | quote }} | wc -c
+    executable: /bin/bash
+  register: _tmkms_consensus_key_len
+  changed_when: false
+  failed_when: false
+  # Read only: run it in --check too, or the assert below sees no output.
+  check_mode: false
+  when:
+    - tmkms_connection_mode == 'tcp' or not _tmkms_priv_validator_key.stat.exists
+    # A FIFO or a device would block the read: the assert refuses it.
+    - _ck.stat.isreg
+
+- name: Fail if the consensus key is not a 32-byte seed in a regular file
+  vars:
+    _ck: "{{ _tmkms_consensus_key_tcp if tmkms_connection_mode == 'tcp' else _tmkms_consensus_key }}"
+  ansible.builtin.assert:
+    that:
+      - _ck.stat.isreg
+      - _tmkms_consensus_key_len.rc == 0
+      - _tmkms_consensus_key_len.stdout | trim == '32'
+    fail_msg: >-
+      {{ tmkms_remote_dir }}/secrets/consensus.key is the only key on this
+      host ({{ 'tcp signer host' if tmkms_connection_mode == 'tcp'
+               else tmkms_node_secrets_dir ~ '/priv_validator_key.json is gone' }}),
+      and it is not a regular file holding the base64 of a 32-byte seed.
+      Restore it from the backup (TMKMS.md) before running again.
+  when:
+    - tmkms_connection_mode == 'tcp' or not _tmkms_priv_validator_key.stat.exists
+
 # tmkms signs ed25519 only, and gno >= v1.9.0 generates secp256k1 by default.
 # Checked on every run (not under creates:), so a key of another type fails
 # the play even when an older run already wrote a consensus.key from it.
+# Skipped once the key file is removed after the reslice (checked then).
 - name: Assert the validator key is ed25519 (uds mode)
   ansible.builtin.command:
     argv:
@@ -146,7 +198,7 @@
   register: _tmkms_key_type
   changed_when: false
   failed_when: _tmkms_key_type.rc != 0
-  when: tmkms_connection_mode == "uds"
+  when: tmkms_connection_mode == "uds" and _tmkms_priv_validator_key.stat.exists
 
 # uds mode reslice: gnoland stores base64 of the 64-byte seed‖pubkey;
 # softsign wants base64 of just the 32-byte seed. Idempotent (creates:) so an
