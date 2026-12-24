@@ -1852,9 +1852,10 @@
     # hold: without a gnoland process now, it may start one at its next
     # restart (a crash loop, a start of dockerd). Its container is contained
     # below like a recreate that started gnoland, unless the container itself
-    # carries a v0.3.0 or later label (the image configured now may differ)
-    # and runs no gnoland process (held). The look prints the container's
-    # label, then running (a gnoland process), idle (none now), unknown
+    # runs the supervisor with a v0.3.0 or later label (the image configured
+    # now may differ; the plain gnoland image has labels too) and no gnoland
+    # process (held). The look prints the container's entrypoint and label,
+    # then running (a gnoland process), idle (none now), unknown
     # (docker failed) or gone (no container, nothing to contain). Read
     # before the refusal just below: when it fails, the rescue contains the
     # node too.
@@ -1870,7 +1871,7 @@
         chdir: "{{ _gnosupervisor_n.dir }}"
         executable: /bin/bash
       environment:
-        FMT: "{{ '{{' }}index .Config.Labels \"org.opencontainers.image.version\"{{ '}}' }}"
+        FMT: "{{ '{{' }}.Path{{ '}}' }} {{ '{{' }}index .Config.Labels \"org.opencontainers.image.version\"{{ '}}' }}"
       register: _gnosupervisor_held_top
       changed_when: false
       check_mode: false
@@ -1879,8 +1880,11 @@
     - name: Note what the held node's container runs
       vars:
         _l: "{{ _gnosupervisor_held_top.stdout_lines | default([]) }}"
-        _lbl: "{{ _l[0] | default('') | trim | regex_replace('^v', '') }}"
-        _new: "{{ _lbl is match('^[0-9]+[.][0-9]+[.][0-9]+$') and _lbl is version('0.3.0', '>=') }}"
+        _w: "{{ (_l[0] | default('')).split() }}"
+        _lbl: "{{ _w[1] | default('') | regex_replace('^v', '') }}"
+        _new: >-
+          {{ _w[0] | default('') == _gnosupervisor_entrypoint
+             and _lbl is match('^[0-9]+[.][0-9]+[.][0-9]+$') and _lbl is version('0.3.0', '>=') }}
         _v: "{{ _l[1] | default('unknown') | trim }}"
       ansible.builtin.set_fact:
         _gnosupervisor_held_look: "{{ 'held' if (_new | bool and _v == 'idle') else _v }}"
@@ -1906,9 +1910,9 @@
           WARNING: {{ _gnosupervisor_n.dir }} {{ _gnosupervisor_n.service }} is under
           the operator's hold and {{ _gnosupervisor_image_ref }} has no v0.3.0 or
           later label: compose up was not run{{ ' (the new webhook URL file is not in use)'
-          if _gnosupervisor_webhook_stale | bool else '' }}, and its container is
-          killed below (that image ignores the hold). Never run docker compose up for
-          it while the hold is there; use a v0.3.0 or later image, or lift the hold,
+          if _gnosupervisor_webhook_stale | bool else '' }}{{ ', and its container (which runs v0.3.0 or later, without gnoland) is left as it is'
+          if _gnosupervisor_held_look == 'held' else ', and its container is killed below (it may ignore the hold)' }}.
+          Never run docker compose up for it while the hold is there; use a v0.3.0 or later image, or lift the hold,
           then run again.
       when:
         - _gnosupervisor_held_old | bool
@@ -2173,7 +2177,8 @@
     # held node's files) must not leave gnoland running under the hold.
     # Contained here, as the block does. The label read is the container's
     # own (compose up may have failed before the recreate): a held node whose
-    # container has no v0.3.0 or later label is killed at once, running or
+    # container does not run the supervisor with a v0.3.0 or later label is
+    # killed at once, running or
     # not (its restart policy goes to no). One with that label held since
     # before the recreate is killed unless it is shown to keep gnoland
     # stopped: no "starting gnoland" since a start of this run's recreate,
@@ -2190,8 +2195,8 @@
           set -o pipefail;
           id=$(docker compose ps --all --quiet {{ _gnosupervisor_n.service | quote }}) || { echo '?'; echo unknown; exit 0; };
           [ -n "$id" ] || { echo; echo gone; exit 0; };
-          st=$(docker inspect --format "$FMT" "$id") && read -r status started label <<<"$st" || { echo '?'; echo unknown; exit 0; };
-          echo "$label";
+          st=$(docker inspect --format "$FMT" "$id") && read -r status started path label <<<"$st" || { echo '?'; echo unknown; exit 0; };
+          echo "$path $label";
           c=$(docker logs --since "$started" "$id" 2>&1 | awk '/"msg":"starting gnoland"/ { s++ } /"alert":"operator-hold"/ { h++ }
           END { print s + 0, h + 0 }') && read -r s h <<<"$c" || { echo unknown; exit 0; };
           if [ "$RECREATED" = yes ] && [ "$s" -gt 0 ]; then echo running; exit 0; fi;
@@ -2203,7 +2208,7 @@
         executable: /bin/bash
       environment:
         FMT: >-
-          {{ '{{' }}.State.Status{{ '}}' }} {{ '{{' }}.State.StartedAt{{ '}}' }}
+          {{ '{{' }}.State.Status{{ '}}' }} {{ '{{' }}.State.StartedAt{{ '}}' }} {{ '{{' }}.Path{{ '}}' }}
           {{ '{{' }}index .Config.Labels "org.opencontainers.image.version"{{ '}}' }}
         # A "starting gnoland" line counts only if this run recreated the
         # container (a container left alone logged it before the hold).
@@ -2227,8 +2232,11 @@
           {{ (_gnosupervisor_rescue_top.stdout_lines | default([]))
              if _gnosupervisor_rescue_top is not skipped else [] }}
         _top_new: "{{ (_look[1] | default('unknown') | trim) if _look | length > 0 else 'skipped' }}"
-        _lbl: "{{ _look[0] | default('') | trim | regex_replace('^v', '') }}"
-        _cont_new: "{{ _lbl is match('^[0-9]+[.][0-9]+[.][0-9]+$') and _lbl is version('0.3.0', '>=') }}"
+        _w: "{{ (_look[0] | default('')).split() }}"
+        _lbl: "{{ _w[1] | default('') | regex_replace('^v', '') }}"
+        _cont_new: >-
+          {{ _w[0] | default('') == _gnosupervisor_entrypoint
+             and _lbl is match('^[0-9]+[.][0-9]+[.][0-9]+$') and _lbl is version('0.3.0', '>=') }}
         _keep_old: "{{ _top_new not in ['skipped', 'gone'] and not _cont_new | bool }}"
       ansible.builtin.set_fact:
         _gnosupervisor_rescue_contain: >-

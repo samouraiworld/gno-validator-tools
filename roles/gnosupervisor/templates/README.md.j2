@@ -312,11 +312,7 @@ ignore the hold. The lines below skip such a container.
 ```bash
 docker compose ps -a
 {% for s in services %}
-{% if s in (nodes | map(attribute='service') | list) %}
-id=$(docker compose ps -aq {{ s }}); if [ -n "$id" ] && docker inspect --format json "$id" | grep -q '"RestartPolicy":{"Name":"no"'; then echo "{{ s }}: killed under the hold, not started"; else docker compose up -d --no-recreate --no-deps {{ s }}; fi
-{% else %}
-docker compose up -d --no-recreate --no-deps {{ s }}
-{% endif %}
+id=$(docker compose ps -aq {{ s }}); if [ -z "$id" ]; then docker compose up -d --no-recreate --no-deps {{ s }}; elif ! j=$(docker inspect "$id"); then echo "{{ s }}: docker inspect failed, not started"; elif grep -q '"Name": "no"' <<<"$j"; then echo "{{ s }}: killed under the hold, not started"; else docker compose up -d --no-recreate --no-deps {{ s }}; fi
 {% endfor %}
 ```
 {% if validators | length > 0 %}

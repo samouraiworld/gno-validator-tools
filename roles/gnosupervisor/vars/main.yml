@@ -240,3 +240,7 @@ _gnosupervisor_contain_why:
     could not be shown to keep gnoland stopped (no operator-hold alert since
     its start, or docker failed) and may run gnoland
   old: runs an image without a v0.3.0 or later label, which ignores the hold
+
+# The supervisor image's entrypoint: a container that runs anything else
+# (the plain gnoland image, with labels of its own) ignores the hold.
+_gnosupervisor_entrypoint: /usr/bin/gnosupervisor
