@@ -229,3 +229,18 @@ _gnosupervisor_live_py: |
 _gnosupervisor_python: >-
   {{ ansible_facts.python.executable
      | default(ansible_facts.discovered_interpreter_python | default('/usr/bin/python3', true), true) }}
+
+# Why a held node was contained (node.yml: _gnosupervisor_contain_reason),
+# after "its supervisor" / "the supervisor".
+_gnosupervisor_contain_why:
+  logged: logged "starting gnoland" since the recreate
+  ran: ran gnoland
+  top_failed: could not be checked (docker compose top failed) and may run gnoland
+  unknown: >-
+    could not be shown to keep gnoland stopped (no operator-hold alert since
+    its start, or docker failed) and may run gnoland
+  old: runs an image without a v0.3.0 or later label, which ignores the hold
+
+# The supervisor image's entrypoint: a container that runs anything else
+# (the plain gnoland image, with labels of its own) ignores the hold.
+_gnosupervisor_entrypoint: /usr/bin/gnosupervisor

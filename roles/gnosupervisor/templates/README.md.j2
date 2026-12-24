@@ -204,7 +204,9 @@ gnoland.
 {% else %}
 `gnosupervisor_recreate` is off on this host: the run recreates nothing.
 Recreate each node by hand, one at a time, in this order:
-`docker compose up -d --no-deps <service>`.
+`docker compose up -d --no-deps <service>`; never a node under the
+operator's hold (`gnosupervisor.hold` in its data dir) unless its image is
+v0.3.0 or later: an older supervisor ignores the hold.
 {% endif %}
 Each recreate is a gnoland restart: the node is down while it loads its
 store, which takes minutes on a large chain.
@@ -236,16 +238,35 @@ during a switch or a restore. Full rules: roles/gnosupervisor/README.md, "Rollba
 Set the operator's hold: the supervisor stops gnoland and keeps it stopped,
 after a restart of the container, of Docker or of the host too. The
 supervisor itself keeps running and alerts `operator-hold` (no
-`validator-down` meanwhile).
+`validator-down` meanwhile). The node is out only once both hold: an
+`operator-hold` alert logged after the `hold` command (an older one, from a
+past maintenance, proves nothing) and no `gnoland start` process left in the
+container. The wait below checks both, from the time taken before the hold,
+and prints `out` only when every check worked (a docker error keeps it
+waiting). A failed `hold` command stops the chain: no wait, no `out`. On a
+node that was already held, the next `operator-hold` alert can take up to
+30 minutes (lasting alerts repeat every 30 minutes). Never set the hold
+while a run of the role is in progress on this host: a hold set during its
+recreate may not be seen by it.
 {% for n in nodes %}
 
 ```bash
-docker compose exec {{ n.service }} gnosupervisor hold --data-dir=/gnoroot/gnoland-data --reason=maintenance
-docker compose logs {{ n.service }} | grep '"alert":"operator-hold"' | tail -n 1   # wait for this line
+T=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ) \
+  && docker compose exec {{ n.service }} gnosupervisor hold --data-dir=/gnoroot/gnoland-data --reason=maintenance \
+  && until a=$(docker compose logs --since "$T" {{ n.service }}) && grep -q '"alert":"operator-hold"' <<<"$a" \
+  && p=$(docker compose top {{ n.service }}) && ! grep -q 'gnoland start' <<<"$p"; do sleep 2; done && echo out
 {% if n.metrics_bind | length > 0 %}
-curl -s http://{{ n.metrics_bind }}/metrics | grep 'gnosupervisor_state{state="held"}'   # 1
+curl -s http://{{ n.metrics_bind }}/metrics | grep 'gnosupervisor_state{state="held"}'   # must end in 1
 {% endif %}
-docker compose exec {{ n.service }} gnosupervisor unhold --data-dir=/gnoroot/gnoland-data   # back: gnoland starts again
+```
+{% endfor %}
+
+Back in service, only once no other node signs with this node's key (run it
+alone, never in the same paste as the hold):
+{% for n in nodes %}
+
+```bash
+docker compose exec {{ n.service }} gnosupervisor unhold --data-dir=/gnoroot/gnoland-data   # gnoland starts again
 ```
 {% endfor %}
 
@@ -255,7 +276,7 @@ on SIGTERM, so Docker starts it again after a reboot or a restart of dockerd.
 {% if validators | length > 0 %}
 
 Validator failover: hold `{{ validators | map(attribute='service') | join('`, `') }}` here first, wait for the
-`operator-hold` alert{{ ' (or `gnosupervisor_state{state="held"}` at 1)' if validators | selectattr('metrics_bind', 'ne', '') | list | length > 0 else '' }}, not only for
+`out` line of the wait above{{ ' and `gnosupervisor_state{state="held"}` at 1' if validators | selectattr('metrics_bind', 'ne', '') | list | length > 0 else '' }}, not only for
 the node to stop signing, and only then start the other node with the key.
 The hold fences this supervisor only: a copy of the data dir, another host or
 a gnoland started outside the supervisor do not read it. To come back, stop
@@ -284,11 +305,14 @@ back, and its node starts unless it is under the operator's hold. The plain
 containers of this dir{{ ' (the signer included)' if validators | length > 0 else '' }} follow their own restart policy and may stay
 stopped. After every reboot, look, then start by name each service that ran
 before it ({{ 'the signer first, if it is stopped' if validators | length > 0 else 'if it is stopped' }}).
+Never start a node whose container the role killed under the operator's hold
+(a run failed and said so; its restart policy is `no`): its supervisor may
+ignore the hold. The lines below skip such a container.
 
 ```bash
 docker compose ps -a
 {% for s in services %}
-docker compose up -d --no-recreate --no-deps {{ s }}
+id=$(docker compose ps -aq {{ s }}); if [ -z "$id" ]; then docker compose up -d --no-recreate --no-deps {{ s }}; elif ! j=$(docker inspect "$id"); then echo "{{ s }}: docker inspect failed, not started"; elif grep -q '"Name": "no"' <<<"$j"; then echo "{{ s }}: killed under the hold, not started"; else docker compose up -d --no-recreate --no-deps {{ s }}; fi
 {% endfor %}
 ```
 {% if validators | length > 0 %}

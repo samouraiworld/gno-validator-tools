@@ -242,7 +242,7 @@
   ansible.builtin.assert:
     that:
       - gnosupervisor_webhook_url | length == 0
-        or (gnosupervisor_webhook_url | trim is match('^https://[^/?#@\\x00-\\x20\\x7f-\\uffff]+([/?#][\\x21-\\x7e]*)?\\Z')
+        or (gnosupervisor_webhook_url | trim is match('^https://[^/?#@\\\\\\x00-\\x20\\x7f-\\uffff]+([/?#][\\x21-\\x7e]*)?\\Z')
             and gnosupervisor_webhook_url | trim is match('^[\\x21-\\x7e]+\\Z')
             and gnosupervisor_webhook_url | trim | length <= 8191)
     fail_msg: >-
