@@ -150,7 +150,19 @@ _gnosupervisor_signer_py: |
                       if name in found:
                           sys.exit("config.toml: " + name + " set twice (keys that differ only in case)")
                       found[name] = v
-          print(json.dumps({"signers": sorted(found), "addresses": found}))
+          # The local key file gnoland falls back to when it has no external
+          # signer (a release that does not know tmkms_listener ignores it):
+          # consensus.priv_validator.local_signer, under the secrets dir.
+          ls = [v for cs in ci(c, "consensus") for pv in ci(cs, "priv_validator")
+                for v in ci(pv, "local_signer")]
+          if len(ls) > 1:
+              sys.exit("config.toml: local_signer set twice (keys that differ only in case)")
+          if ls and not isinstance(ls[0], str):
+              sys.exit("config.toml: consensus.priv_validator.local_signer is not a string")
+          ls = ls[0] if ls else "priv_validator_key.json"
+          if not ls or "\n" in ls or "\x00" in ls:
+              sys.exit("config.toml: consensus.priv_validator.local_signer is empty or not one line")
+          print(json.dumps({"signers": sorted(found), "addresses": found, "local_signer": ls}))
           sys.exit(0)
       print("signer" if any(str(v or "").strip() for v in rs + tl) else "none")
       sys.exit(0)

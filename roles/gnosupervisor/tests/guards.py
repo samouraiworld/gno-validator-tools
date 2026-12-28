@@ -4,7 +4,9 @@
 Takes the vars of two tasks from tasks/node.yml as they are written:
 "Refuse a docker-compose.yml that widens the supervised container" (mounts)
 and "Refuse a tcp signer another service of the dir can reach" (signer
-address). For each case it feeds them a merged compose config, as
+address), and the two that gate the automatic switch of a validator
+(tmkms only, no local key file), with the signer script of vars/main.yml.
+For the first two it feeds them a merged compose config, as
 `docker compose config --format json` prints it, and asserts which mounts or
 services are refused. Runs on the controller only (no host, no Docker):
 
@@ -15,6 +17,7 @@ and PyYAML.
 """
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -289,9 +292,135 @@ def widen_task(name, extra, refused):
         "that": ["(not (" + cond + ")) == _want_refused"], "quiet": True}}
 
 
+# The automatic switch of a validator: tmkms only, no local key file.
+AUTO_TMKMS = "Refuse the automatic switch on a validator that does not sign through tmkms"
+AUTO_KEY = "Refuse the automatic switch on a validator that keeps a local key file"
+# name: (task, prepare_only, signers, local_signer, local key files found, refused)
+AUTO = {
+    "tmkms, automatic": (AUTO_TMKMS, False, ["tmkms_listener"], "priv_validator_key.json", [], False),
+    "gnokms, automatic": (AUTO_TMKMS, False, ["remote_signer"], "priv_validator_key.json", [], True),
+    "gnokms, prepare-only": (AUTO_TMKMS, True, ["remote_signer"], "priv_validator_key.json", [], False),
+    "no signer, automatic": (AUTO_TMKMS, False, [], "priv_validator_key.json", [], True),
+    "tmkms and gnokms, automatic": (AUTO_TMKMS, False, ["remote_signer", "tmkms_listener"],
+                                    "priv_validator_key.json", [], True),
+    "no local key": (AUTO_KEY, False, ["tmkms_listener"], "priv_validator_key.json", [], False),
+    "default local key present": (AUTO_KEY, False, ["tmkms_listener"], "priv_validator_key.json",
+                                  [D + "/validator/gnoland-data/secrets/priv_validator_key.json"], True),
+    "other local key present": (AUTO_KEY, False, ["tmkms_listener"], "k.json",
+                                [D + "/validator/gnoland-data/secrets/k.json"], True),
+    "local_signer with ..": (AUTO_KEY, False, ["tmkms_listener"], "../../k.json", [], True),
+    "local_signer in a subdir": (AUTO_KEY, False, ["tmkms_listener"], "sub/k.json", [], True),
+}
+
+
+def auto_task(name, task, prepare_only, signers, local_signer, found, refused):
+    t = find(doc, task)
+    v = dict(BASE)
+    v["_gnosupervisor_n"] = dict(BASE["_gnosupervisor_n"], prepare_only=prepare_only)
+    v["_gnosupervisor_val_signer"] = {"stdout": json.dumps(
+        {"signers": signers, "addresses": {k: "unix:///x" for k in signers}, "local_signer": local_signer})}
+    v["_gnosupervisor_val_localkey"] = {"results": [{"item": f, "stat": {"exists": True}} for f in found]
+                                        + [{"item": "/nowhere", "stat": {"exists": False}}]}
+    v.update(t.get("vars") or {})
+    cond = " and ".join("(" + c + ")" for c in t["ansible.builtin.assert"]["that"])
+    v["_want_refused"] = refused
+    return {"name": "auto: " + name, "vars": v, "ansible.builtin.assert": {
+        "that": ["(not (" + cond + ")) == _want_refused"], "quiet": True}}
+
+
+# The signer script of vars/main.yml in count mode: (config.toml, exit code, local_signer).
+VARS = yaml.safe_load(open(os.path.join(HERE, "..", "vars", "main.yml")))
+TOML_CASES = {
+    "tmkms, default key name": ('[consensus.priv_validator.tmkms_listener]\nlisten_addr = "unix:///r/s"\n',
+                                0, "priv_validator_key.json"),
+    "tmkms, own key name": ('[consensus.priv_validator]\nlocal_signer = "k.json"\n'
+                            '[consensus.priv_validator.tmkms_listener]\nlisten_addr = "unix:///r/s"\n', 0, "k.json"),
+    "local_signer twice": ('[consensus.priv_validator]\nlocal_signer = "a"\nLOCAL_SIGNER = "b"\n', 1, None),
+    "local_signer empty": ('[consensus.priv_validator]\nlocal_signer = ""\n', 1, None),
+    "local_signer not a string": ('[consensus.priv_validator]\nlocal_signer = 5\n', 1, None),
+}
+
+
+def toml_case(name, text, code, local_signer):
+    import base64
+    r = subprocess.run([sys.executable, "-I", "-c", VARS["_gnosupervisor_signer_py"], "count"],
+                       input=base64.b64encode(text.encode()).decode(), capture_output=True, text=True)
+    ok = (r.returncode == 0) == (code == 0)
+    if ok and code == 0:
+        ok = json.loads(r.stdout)["local_signer"] == local_signer
+    if not ok:
+        print("signer script case %r: exit %d, out %r, err %r" % (name, r.returncode, r.stdout, r.stderr))
+    return ok
+
+
+toml_ok = all([toml_case(n, *c) for n, c in TOML_CASES.items()])
+
+# The stat task and the assert together, as written, on real files: name:
+# (files in secrets/, local_signer, prepare_only, refused).
+KEYFILES = {
+    "no file": ([], "priv_validator_key.json", False, False),
+    "default file": (["priv_validator_key.json"], "priv_validator_key.json", False, True),
+    "own name, its file": (["k.json"], "k.json", False, True),
+    "own name, default file": (["priv_validator_key.json"], "k.json", False, True),
+    "own name with leading /": (["k.json"], "/k.json", False, True),
+    "own name, no file": (["other.json"], "k.json", False, False),
+    "default file, prepare-only": (["priv_validator_key.json"], "priv_validator_key.json", True, False),
+    "dangling link": (["@priv_validator_key.json"], "priv_validator_key.json", False, True),
+    "own name in upper case, default file": (["priv_validator_key.json"], "PRIV_VALIDATOR_KEY.JSON",
+                                             False, True),
+    # secrets/ is a link to an empty dir: what the host sees through it is
+    # not what the container sees.
+    "secrets dir a link": (None, "priv_validator_key.json", False, True),
+    "secrets dir a link, prepare-only": (None, "priv_validator_key.json", True, False),
+    "no secrets dir": ("none", "priv_validator_key.json", False, False),
+    "secrets a regular file": ("file", "priv_validator_key.json", False, True),
+}
+KEYDIR = tempfile.mkdtemp(prefix="gnosupervisor-guards-")
+stat_task = find(doc, "Look for the validator's local key file")
+key_task = find(doc, AUTO_KEY)
+dir_stat_task = find(doc, "Look at the validator's secrets dir")
+dir_task = find(doc, "Refuse the automatic switch on a validator whose secrets dir is a link")
+
+
+def keyfile_task(i, name, files, local_signer, prepare_only, refused):
+    data = os.path.join(KEYDIR, str(i))
+    if files is None:
+        os.makedirs(os.path.join(KEYDIR, str(i) + "-elsewhere"))
+        os.makedirs(data)
+        os.symlink(os.path.join(KEYDIR, str(i) + "-elsewhere"), os.path.join(data, "secrets"))
+        files = []
+    elif files in ("none", "file"):
+        os.makedirs(data)
+        if files == "file":
+            open(os.path.join(data, "secrets"), "w").close()
+        files = []
+    else:
+        os.makedirs(os.path.join(data, "secrets"))
+    for f in files:
+        if f.startswith("@"):
+            os.symlink("/nowhere/at/all", os.path.join(data, "secrets", f[1:]))
+        else:
+            open(os.path.join(data, "secrets", f), "w").close()
+    v = {"_gnosupervisor_n": dict(BASE["_gnosupervisor_n"], data_dir=data, prepare_only=prepare_only),
+         "_gnosupervisor_val_signer": {"stdout": json.dumps(
+             {"signers": ["tmkms_listener"], "addresses": {"tmkms_listener": "unix:///x"},
+              "local_signer": local_signer})},
+         "gnosupervisor_allow_unguarded": False}
+    return [
+        {"name": "keyfile: " + name, "vars": v, "block": [
+            stat_task, dir_stat_task, dir_task, key_task,
+            {"ansible.builtin.set_fact": {"_keyfile_refused": False}}],
+         "rescue": [{"ansible.builtin.set_fact": {"_keyfile_refused": True}}]},
+        {"name": "keyfile result: " + name, "ansible.builtin.assert": {
+            "that": ["_keyfile_refused == " + str(refused)], "quiet": True}},
+    ]
+
 tasks = [mount_task(n, *c) for n, c in MOUNTS.items()]
 tasks += [widen_task(n, *c) for n, c in WIDEN.items()]
 tasks += [signer_task(n, *c) for n, c in SIGNERS.items()]
+tasks += [auto_task(n, *c) for n, c in AUTO.items()]
+for i, (n, c) in enumerate(KEYFILES.items()):
+    tasks += keyfile_task(i, n, *c)
 play = [{"name": "gnosupervisor validator guards", "hosts": "localhost", "gather_facts": False,
          "tasks": tasks}]
 
@@ -300,5 +429,9 @@ with tempfile.TemporaryDirectory() as tmp:
     with open(path, "w") as f:
         yaml.safe_dump(play, f, sort_keys=False, width=1000)
     r = subprocess.run(["ansible-playbook", "-i", "localhost,", "-c", "local", path])
-print("%d mount cases, %d widening cases, %d signer cases: %s" % (len(MOUNTS), len(WIDEN), len(SIGNERS), "ok" if r.returncode == 0 else "FAILED"))
-sys.exit(r.returncode)
+shutil.rmtree(KEYDIR)
+ok = r.returncode == 0 and toml_ok
+print("%d mount cases, %d widening cases, %d signer cases, %d automatic switch cases, %d key file cases, "
+      "%d signer script cases: %s" % (len(MOUNTS), len(WIDEN), len(SIGNERS), len(AUTO), len(KEYFILES),
+                                      len(TOML_CASES), "ok" if ok else "FAILED"))
+sys.exit(0 if ok else 1)

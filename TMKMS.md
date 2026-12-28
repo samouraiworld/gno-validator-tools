@@ -226,7 +226,10 @@ is safely backed up out-of-band:
 The reslice task is `creates:`-guarded on `tmkms/secrets/consensus.key`, so
 re-running the role **never** silently rotates the key. To force a refresh
 from the *same* `priv_validator_key.json` (e.g. after fixing a corrupted
-`consensus.key`):
+`consensus.key`), and only while `gnoland-data/secrets/priv_validator_key.json`
+is still there: the automatic switch under gnosupervisor needs that file
+removed, and `consensus.key` is then the only copy on the host. Without it,
+restore `consensus.key` from the backup (§6) instead of removing it.
 
 ```bash
 rm /root/<gno_dir>/tmkms/secrets/consensus.key
@@ -272,8 +275,12 @@ these for you):
    `kms-identity.key` (tmkms side). None of these come from the snapshot
    archive — the archive is chain data only.
 3. The restored `consensus_state.json`'s height/round/step must be **≥**
-   whatever that key last signed. If unsure which copy is newer, treat the
-   most recent one you have as authoritative and never go backwards.
+   whatever that key last signed. A backup taken before the last signature
+   is older than that, whatever its date: if no copy is known to be at least
+   the last signed height, keep the validator stopped until the chain has
+   committed past every height the key may have signed, then set the state
+   to that height. Never go backwards. A voted halt keeps the `chain_id`: it
+   is never a "new chain" (§10), so the state file stays.
 
 Sequence:
 
@@ -502,6 +509,16 @@ Write the highest step, so the node never signs that height and round again.
 Procedure (rehearsed on the devnet: `make gnokms-import`, `make switch-to-gnokms`,
 `make switch-to-tmkms`, see `devnet/signer-switch.sh`):
 
+0. Under gnosupervisor with `prepare_only: false` (the automatic switch,
+   tmkms only): set `prepare_only: true` for the validator in the inventory
+   and run `install-gnosupervisor.yml` first. The role reads the signer at
+   each run only; a validator moved to gnokms by hand would keep switching
+   on its own at the next halt. Then check that the running container
+   has the flag: `docker inspect <validator container> --format '{{.Args}}'`
+   shows `--prepare-only`. With `gnosupervisor_recreate: false` the run only
+   stages the files and does not recreate the container; run
+   `docker compose up -d` in the node's dir yourself. Go on to step 1 only
+   once `--prepare-only` is there.
 1. Import the key: build `tools/gnokms-import-key` against the gno version the
    node runs, then
    `gnokms-import-key -tmkms-key consensus.key -expect-address <g1 validator address> -home <keybase>`.
@@ -519,7 +536,14 @@ Procedure (rehearsed on the devnet: `make gnokms-import`, `make switch-to-gnokms
    temporary file, `sync` it, rename it into place, then `sync` the directory,
    so a power cut cannot bring the old file back.
 5. In `.env`: empty `TMKMS_*`, set `GNOKMS_SERVER_ADDR` (and
-   `GNOKMS_AUTHORIZED_KEYS` on TCP). Start gnokms
+   `GNOKMS_AUTHORIZED_KEYS` on TCP). Under gnosupervisor the override
+   replaces `/entrypoint.sh`, so `.env` does not reach `config.toml`: edit
+   `gnoland-data/config/config.toml` yourself (empty
+   `consensus.priv_validator.tmkms_listener.*`, set
+   `consensus.priv_validator.remote_signer.server_address`, and on TCP
+   `consensus.priv_validator.remote_signer.tcp_authorized_keys` to the
+   `GNOKMS_AUTHORIZED_KEYS` value), or roll the role back (`state: absent`)
+   first. Start gnokms
    (`gnokms gnokey <key> -home <keybase> -listener <addr> -insecure-password-stdin < <password file>`),
    then the validator.
 6. Check: the start log shows the remote signer, our address precommits in each
@@ -531,7 +555,9 @@ Procedure (rehearsed on the devnet: `make gnokms-import`, `make switch-to-gnokms
 Rollback: stop gnokms and the validator, write tmkms's `consensus_state.json`
 from the node's `priv_validator_state.json` as
 `{"height": "<node height>", "round": "<node round>", "step": 2, "block_id": {"hash": "<64 x F>", "parts": {"total": 1, "hash": "<64 x F>"}}}`,
-restore the `TMKMS_*` values, start tmkms then the validator. The placeholder
+restore the `TMKMS_*` values (under gnosupervisor, in `config.toml`: empty
+`consensus.priv_validator.remote_signer.*` and set the `tmkms_listener` fields
+back, as in step 5), start tmkms then the validator. The placeholder
 `block_id` matches no real block, so tmkms refuses both a block vote and a nil
 vote at that height and round; with `"block_id": null` it would accept a nil
 precommit there. In both directions, never write a state that is behind the
