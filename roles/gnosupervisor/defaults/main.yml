@@ -11,20 +11,20 @@
 gnosupervisor_enabled: false
 
 # --- Supervisor image ------------------------------------------------------
-# The published image of gno-node-supervisor v0.3.0 (commit bf515f4), pinned
+# The published image of gno-node-supervisor v0.4.1 (commit fa11489), pinned
 # by digest: the role pulls it and builds nothing. Its labels
 # org.opencontainers.image.version and .revision name the release and the
 # commit (the binary has no --version). The release check (the downloaded
 # gnoland's `version`) runs in a sandbox as a dedicated user: the role gives
 # the container CAP_SETUID/CAP_SETGID for it and waits for the line "release
 # check sandbox ready". Keep both with any other image.
-gnosupervisor_image: "ghcr.io/samouraiworld/gno-node-supervisor@sha256:ee9b423886d331bb97248c053684385537ad91e754024cef5d5e2437dcf4516d"
+gnosupervisor_image: "ghcr.io/samouraiworld/gno-node-supervisor@sha256:ec21227c017186db09362be00332fdbc06b746bb5a09058af66a32caa767c5af"
 # Build fallback only, with gnosupervisor_image set to "": the role builds an
 # image on the host from this commit of gno-node-supervisor (deploy/Dockerfile,
 # whose base images are pinned by digest), tagged gnosupervisor:<commit>. Pin a
-# full 40-character commit, never a branch. bf515f4 is v0.3.0, the commit of
+# full 40-character commit, never a branch. fa11489 is v0.4.1, the commit of
 # the image above.
-gnosupervisor_version: "bf515f4ae7a0a794a907fbb9c5a13c513f14e1ed"
+gnosupervisor_version: "fa1148953acfd8e0055e2ef3df496cbe0d406ceb"
 gnosupervisor_repo_url: "https://github.com/samouraiworld/gno-node-supervisor.git"
 gnosupervisor_src_dir: "/opt/gno-node-supervisor"
 

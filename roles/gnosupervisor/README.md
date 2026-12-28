@@ -28,7 +28,7 @@ Per host (`gnosupervisor_enabled: true` and `gnosupervisor_nodes`):
    each data dir once (set `data_dir`: the default `<dir>/gnoland-data` would
    be shared), each `metrics_bind` once.
 1. Pulls the published supervisor image, pinned by digest
-   (`gnosupervisor_image`, by default gno-node-supervisor v0.3.0). With
+   (`gnosupervisor_image`, by default gno-node-supervisor v0.4.1). With
    `gnosupervisor_image` set to `""`, it builds one on the host instead from a
    pinned commit (`gnosupervisor_version`, `deploy/Dockerfile`), with the tag
    `gnosupervisor:<commit>`; if the tag already exists with the same revision
@@ -294,8 +294,8 @@ The full list, with comments, is in `defaults/main.yml`. Set them per host
 | --- | --- | --- |
 | `gnosupervisor_enabled` | `false` | opt-in per host |
 | `gnosupervisor_nodes` | `[]` | one entry per gnoland instance (below) |
-| `gnosupervisor_image` | v0.3.0 `ghcr.io/samouraiworld/gno-node-supervisor@sha256:ee9b4238…` | published image `name@sha256:…`; `""`: build on the host |
-| `gnosupervisor_version` | `bf515f4a…` (v0.3.0) | build fallback only: gno-node-supervisor commit the image is built from when `gnosupervisor_image` is `""` |
+| `gnosupervisor_image` | v0.4.1 `ghcr.io/samouraiworld/gno-node-supervisor@sha256:ec21227c…` | published image `name@sha256:…`; `""`: build on the host |
+| `gnosupervisor_version` | `fa114895…` (v0.4.1) | build fallback only: gno-node-supervisor commit the image is built from when `gnosupervisor_image` is `""` |
 | `gnosupervisor_webhook_url` | `""` | alert webhook URL, from Ansible Vault; `""`: `gnosupervisor.env` (see "Alert webhook") |
 | `gnosupervisor_ledger_gno_commit` / `gnosupervisor_ledger_sha256` | required | pinned upgrade ledger; set both together |
 | `gnosupervisor_recreate` | `true` | run `docker compose up -d` for each node |
@@ -501,10 +501,14 @@ docker run --rm --pull never --cap-drop ALL --security-opt no-new-privileges --r
 
 A run during the wait keeps the new files (it does not take the wait for a
 failed start) and ends with a warning, so a wrong URL can be corrected then.
+A sentry of the same host stopped at the halt (`prepare_only: true`) makes that
+run refuse before any change: switch it first, or set
+`not_signing_confirmed: true` on it if it holds no validator key.
 To stop the switch itself during the wait, use the operator's hold
 (`gnosupervisor hold`, see the dir's `README.md`), not `prepare_only: true`:
 the recreated supervisor would exit at the halt, and the run would put the
-automatic switch back.
+automatic switch back. The hold takes effect at the next poll; the time on
+hold does not count, and the wait starts over once the hold is lifted.
 
 With `prepare_only: true` the flags are left out: the operator's `switch` is
 the go-ahead. An automatic validator without `switch_after` is accepted: the
