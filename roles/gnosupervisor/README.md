@@ -315,6 +315,8 @@ Keys of a `gnosupervisor_nodes` entry:
 | `state` | `present` | `absent`: back to the plain setup |
 | `data_dir` | `<dir>/gnoland-data` | in `compose/validator-sentry-tmkms/`: `<dir>/sentry/gnoland-data` or `<dir>/validator/gnoland-data`; one node per data dir |
 | `prepare_only` | `true` | at a halt, prepare and stop; the operator switches; `false` on the autoheal timer's node needs `heal: true`; `false` on a validator needs tmkms as its signer (see "Not supported yet") |
+| `switch_after` | `[]` | validator only: RPC URLs of its sentries, as its container reaches them; at a voted halt it starts the new release after them (see "A validator after its sentries") |
+| `switch_wait` | `""` | how long it waits for them before it switches all the same: `90s`, `10m`, `1h`, `0` for no limit; empty: the supervisor's default, `10m` |
 | `heal` | `false` | the supervisor restarts the node when it is stuck; retires the autoheal units if they heal this node |
 | `snapshot_restore` | `false` | sentry with `heal: true` only: restore a snapshot when a restart does not unstick the node |
 | `snapshot_source` | `""` | `https://` URL of the snapshots (host, port, path); empty: the supervisor's default, `https://snapshots.gno.land` |
@@ -416,9 +418,11 @@ the node past a halt its ledger does not know.
    supervisor never starts or stops tmkms.
 6. **Automatic switch on the validator** (`prepare_only: false`), tmkms
    only, once one halt went well with the validator in prepare-only and the
-   sentry switching by itself. Heal and snapshot restore stay off. At the
-   halt the validator switches on its own, as the sentry does: watch the
-   alerts of both (see the dir's `README.md`, "Update at a voted halt").
+   sentry switching by itself. Set `switch_after` to its sentries in the same
+   change, so that it switches after them (see "A validator after its
+   sentries"). Heal and snapshot restore stay off. At the halt both switch on
+   their own: watch the alerts of both (see the dir's `README.md`, "Update at
+   a voted halt").
 
 Each step:
 
@@ -426,6 +430,87 @@ Each step:
 ansible-playbook -i inventory.yaml install-gnosupervisor.yml --limit <host> --check --diff
 ansible-playbook -i inventory.yaml install-gnosupervisor.yml --limit <host>
 ```
+
+## A validator after its sentries
+
+At a voted halt each supervisor switches its own node. A validator that
+starts the new release before its sentries has no peer on it. `switch_after`
+makes it wait (`gnosupervisor run --switch-after`, gno-node-supervisor v0.4.1
+or later): once its release is ready it stays stopped at the halt until every
+URL answers `/status` on the chain, with a version that meets the voted floor
+and the halt height (alert `switch-waiting-sentries`). After `switch_wait`
+(`10m` by default, `0`: no limit) it switches all the same (alert
+`switch-sentry-timeout`). The order is a matter of liveness: tmkms, not the
+wait, prevents a double signature. gnoland is stopped during the wait, so
+`validator-down` comes too once it passes `downtime_alert_after` (`5m`):
+expected, no reason to start a node by hand or to fail over.
+
+The sentries' answers are not authenticated: whoever can change them on the
+way can end the wait early or stretch it to `switch_wait`, never choose the
+release. Keep the default limit unless the network between them is yours:
+with `0`, a sentry that never comes back keeps the validator stopped.
+
+```yaml
+# Sentry and validator in one dir (compose/validator-sentry-tmkms):
+- service: validator
+  # ...
+  prepare_only: false
+  switch_after: ["http://sentry:26657"]
+  switch_wait: 10m      # optional
+```
+
+The URLs are read from the validator's container, not from the host:
+
+- **Sentry in the same dir**: `http://<sentry service>:26657`, over the compose
+  network the two services share. Nothing to publish. Never
+  `http://127.0.0.1:26657`: there it is the validator itself (refused, as are
+  `localhost` and the validator's own service name).
+- **Sentry in another dir or on another host**: the address of the sentry's
+  RPC on a private network. The compose files publish the RPC on the host's
+  `127.0.0.1` only, so add a second port to the sentry's `docker-compose.yml`,
+  bound to its private address: `"<private ip>:26657:26657"`, then
+  `docker compose up -d` on the sentry. Never bind it to `0.0.0.0` or to a
+  public address: Docker's published ports bypass ufw, and the RPC would be
+  open to the Internet. A private address is not enough by itself: on a cloud
+  with 1:1 NAT (AWS, GCP) Internet traffic arrives on it, and on a shared
+  private network every neighbour reaches it. Let only the validator's host
+  in: the provider's firewall, or a `DOCKER-USER` rule (`docker_user_rules` of
+  `roles/ufw`, `TMKMS.md` §4; it filters the interface of the default route
+  only, a separate private interface needs its own rule). Then check from
+  another machine that the port is closed. On a tunnel (WireGuard), the
+  address must exist before Docker starts, or the sentry's container fails to
+  start at boot. Otherwise leave `switch_after` empty.
+
+The role checks the values before any change on the host: `http://` or
+`https://`, a host, a port and a path only (no credentials, query or
+fragment), 16 at most, on a validator only; `switch_wait` as `90s`, `10m`,
+`1h` or `0`, and only with `switch_after`. Put no token in the path: it would
+show in the container's command line. `switch_after` needs a published
+supervisor image of v0.4.1 or later: v0.4.0 sees an operator's hold only at
+the end of the wait, and an image built on the host (`gnosupervisor_image:
+""`) does not say its release; both are refused before any node changes, by
+the real run only (`--check` does not look at the image's release). The role does not try the URLs: a name or an address that does
+not answer shows only at the halt, as `switch-waiting-sentries`. Try each one
+from the validator's network first, with the plain gnoland image of `.env`:
+
+```bash
+docker run --rm --pull never --cap-drop ALL --security-opt no-new-privileges --read-only \
+  --network "container:$(docker compose ps -q validator)" \
+  --entrypoint wget "$(sed -n 's/^IMAGES=//p' .env)" -qO- http://sentry:26657/status | grep -E '"(network|build_version|latest_block_height)"'
+```
+
+A run during the wait keeps the new files (it does not take the wait for a
+failed start) and ends with a warning, so a wrong URL can be corrected then.
+To stop the switch itself during the wait, use the operator's hold
+(`gnosupervisor hold`, see the dir's `README.md`), not `prepare_only: true`:
+the recreated supervisor would exit at the halt, and the run would put the
+automatic switch back.
+
+With `prepare_only: true` the flags are left out: the operator's `switch` is
+the go-ahead. An automatic validator without `switch_after` is accepted: the
+run ends with a warning that names it and the sentries supervised on the same
+host. It is a warning because the role cannot tell which sentries, there or
+on another host, are the validator's, and because nothing unsafe follows.
 
 ## Not supported yet
 

@@ -37,6 +37,7 @@
           - "Alerts go to the webhook in `gnosupervisor.env`"
         not_want:
           - "`validator`"
+          - "switch-refused"
           - "plan-removal"
           - "Validator failover"
           - "gnosupervisor-webhook-url-"
@@ -114,6 +115,8 @@
           - "switches by itself"
           - "recreates nothing"
           - "secret-token-1234"
+          - "switch-refused"
+          - "signer-refusal-ahead"
           - "Alerts go to the webhook in `gnosupervisor.env`"
       # A heal sentry that switches by itself, listed after the validator, and
       # a node rolled back (state: absent) in the same dir: the validator is
@@ -175,10 +178,63 @@
           - "A failed switch (`switch-failed`) or a crash loop (`crash-loop`) stops the"
           - "`halt-state-unknown`"
           - "`switch-waiting` every 15 minutes"
+          - "`switch-refused-key-file` (validator, supervisor v0.4.0 or later)"
         not_want:
           - "### 1."
           - "here is prepare-only"
           - "stops, you switch (prepare-only)"
+          - "switch-waiting-sentries"
+          - "switch-sentry-timeout"
+      # The same, the validator after its sentries: default wait.
+      - name: validator-after-sentry
+        dir: /root/onyx
+        nodes:
+          - service: sentry
+            dir: /root/onyx
+            role: sentry
+            data_dir: /root/onyx/sentry/gnoland-data
+            prepare_only: false
+          - service: validator
+            dir: /root/onyx
+            role: validator
+            allow_validator: true
+            data_dir: /root/onyx/validator/gnoland-data
+            prepare_only: false
+            switch_after: ["http://sentry:26657", "http://10.0.0.5:26657/a-path"]
+        want:
+          - "It waits for its sentries first"
+          - "- `http://sentry:26657`\n- `http://10.0.0.5:26657`\n"
+          - "`switch-waiting-sentries`: it waits"
+          - "`validator-down` comes too when the wait passes 5m"
+          - "`resume` makes the supervisor forget that signer"
+          - "`switch-sentry-timeout`: a sentry was still not ready after 10m, and the"
+        not_want:
+          - "no time limit"
+          - "a-path"
+          - "here is prepare-only"
+      # No limit, behind a prepare-only sentry: the validator waits for the
+      # operator's switch of the sentry.
+      - name: validator-after-manual-sentry
+        dir: /root/onyx
+        nodes:
+          - service: sentry
+            dir: /root/onyx
+            role: sentry
+            data_dir: /root/onyx/sentry/gnoland-data
+          - service: validator
+            dir: /root/onyx
+            role: validator
+            allow_validator: true
+            data_dir: /root/onyx/validator/gnoland-data
+            prepare_only: false
+            switch_after: ["http://sentry:26657"]
+            switch_wait: 0
+        want:
+          - "It waits with no time limit (`switch_wait: 0`)"
+          - "`sentry` here is prepare-only: switch it at once (below)."
+        not_want:
+          - "with no peer on it"
+          - "switch-sentry-timeout"
       # A tmkms validator that switches by itself behind a prepare-only
       # sentry: the README says to switch the sentry at once.
       - name: validator-auto-sentry-manual

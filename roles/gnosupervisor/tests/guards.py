@@ -5,7 +5,9 @@ Takes the vars of two tasks from tasks/node.yml as they are written:
 "Refuse a docker-compose.yml that widens the supervised container" (mounts)
 and "Refuse a tcp signer another service of the dir can reach" (signer
 address), and the two that gate the automatic switch of a validator
-(tmkms only, no local key file), with the signer script of vars/main.yml.
+(tmkms only, no local key file), with the signer script of vars/main.yml;
+from tasks/main.yml, the checks of switch_after and switch_wait; and it
+renders templates/docker-compose.override.yml.j2 with them.
 For the first two it feeds them a merged compose config, as
 `docker compose config --format json` prints it, and asserts which mounts or
 services are refused. Runs on the controller only (no host, no Docker):
@@ -26,6 +28,8 @@ import yaml
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 NODE = os.path.join(HERE, "..", "tasks", "node.yml")
+MAIN = os.path.join(HERE, "..", "tasks", "main.yml")
+OVERRIDE = os.path.join(HERE, "..", "templates", "docker-compose.override.yml.j2")
 
 
 def find(tasks, name):
@@ -415,23 +419,260 @@ def keyfile_task(i, name, files, local_signer, prepare_only, refused):
             "that": ["_keyfile_refused == " + str(refused)], "quiet": True}},
     ]
 
-tasks = [mount_task(n, *c) for n, c in MOUNTS.items()]
-tasks += [widen_task(n, *c) for n, c in WIDEN.items()]
-tasks += [signer_task(n, *c) for n, c in SIGNERS.items()]
-tasks += [auto_task(n, *c) for n, c in AUTO.items()]
-for i, (n, c) in enumerate(KEYFILES.items()):
-    tasks += keyfile_task(i, n, *c)
-play = [{"name": "gnosupervisor validator guards", "hosts": "localhost", "gather_facts": False,
-         "tasks": tasks}]
+# --- A validator that waits for its sentries (switch_after, switch_wait) ---
+# The tasks of tasks/main.yml, as written, on inventories.
+MAIN_DOC = yaml.safe_load(open(MAIN))
+DEFAULTS = yaml.safe_load(open(os.path.join(HERE, "..", "defaults", "main.yml")))
+SW_ASSERT = find(MAIN_DOC, "Assert the switch_after and switch_wait of each node")
+SW_FACTS = find(MAIN_DOC, "Find the validators that wait for their sentries at a halt, and those that do not")
+SW_IMAGE = find(MAIN_DOC, "Refuse switch_after without a published image of v0.4.1 or later")
+S1 = "http://sentry:26657"
+
+
+def val(**kw):
+    return dict({"service": "validator", "dir": D, "role": "validator", "allow_validator": True,
+                 "prepare_only": False}, **kw)
+
+
+def sentry(**kw):
+    return dict({"service": "sentry", "dir": D, "role": "sentry"}, **kw)
+
+
+# name: (node, refused)
+SWITCH = {
+    "not set": (val(), False),
+    "empty list": (val(switch_after=[]), False),
+    "null": (val(switch_after=None, switch_wait=None), False),
+    "the sentry of the same dir": (val(switch_after=[S1]), False),
+    "a private address, https, a path, IPv6": (
+        val(switch_after=["http://10.0.0.5:26657", "https://rpc.example.org/sentry-1/", "http://[fd00::5]:26657"]), False),
+    "kept in prepare-only": (val(prepare_only=True, switch_after=[S1]), False),
+    "16 URLs": (val(switch_after=["http://10.0.0.%d:26657" % i for i in range(16)]), False),
+    "17 URLs": (val(switch_after=["http://10.0.0.%d:26657" % i for i in range(17)]), True),
+    "a sentry": (sentry(switch_after=["http://10.0.0.5:26657"]), True),
+    "a sentry with switch_wait": (sentry(switch_wait="5m"), True),
+    "a string, not a list": (val(switch_after=S1), True),
+    "a mapping": (val(switch_after={"url": S1}), True),
+    "false": (val(switch_after=False), True),
+    "an entry that is not a string": (val(switch_after=[26657]), True),
+    "an empty entry": (val(switch_after=[""]), True),
+    "no scheme": (val(switch_after=["sentry:26657"]), True),
+    "tcp://": (val(switch_after=["tcp://sentry:26657"]), True),
+    "upper-case scheme": (val(switch_after=["HTTP://sentry:26657"]), True),
+    "credentials": (val(switch_after=["http://u:p@sentry:26657"]), True),
+    "query": (val(switch_after=[S1 + "/?a=b"]), True),
+    "bare ?": (val(switch_after=[S1 + "?"]), True),
+    "fragment": (val(switch_after=[S1 + "/#x"]), True),
+    "two URLs in one entry": (val(switch_after=[S1 + ",http://b:1"]), True),
+    "a $ compose would interpolate": (val(switch_after=["http://sentry:26657/${X}"]), True),
+    "a trailing newline": (val(switch_after=[S1 + "\n"]), True),
+    "port 0": (val(switch_after=["http://sentry:0"]), True),
+    "port 65536": (val(switch_after=["http://sentry:65536"]), True),
+    "port 65535": (val(switch_after=["http://sentry:65535"]), False),
+    # In the validator's container these are the validator itself.
+    "127.0.0.1": (val(switch_after=["http://127.0.0.1:26657"]), True),
+    "localhost": (val(switch_after=["http://LocalHost:26657"]), True),
+    "0.0.0.0": (val(switch_after=["http://0.0.0.0:26657"]), True),
+    "[::1]": (val(switch_after=["http://[::1]:26657"]), True),
+    "[::]": (val(switch_after=["http://[::]:26657"]), True),
+    "IPv4-mapped loopback": (val(switch_after=["http://[::ffff:7f00:1]:26657"]), True),
+    "IPv4-mapped loopback, dotted": (val(switch_after=["http://[::ffff:127.0.0.1]:26657"]), True),
+    "IPv4-mapped, all groups": (val(switch_after=["http://[0:0:0:0:0:ffff:7f00:1]:26657"]), True),
+    # Go's url.Parse refuses these: a crash loop once recreated.
+    "IPv6 with :::": (val(switch_after=["http://[fd00:::5]:26657"]), True),
+    "IPv6 with two ::": (val(switch_after=["http://[fd00::1::5]:26657"]), True),
+    "IPv6 too short": (val(switch_after=["http://[fd00:1:5]:26657"]), True),
+    "IPv6 with a lone leading colon": (val(switch_after=["http://[:1:2:3:4:5:6:7]:26657"]), True),
+    "no address in brackets": (val(switch_after=["http://[abc]:26657"]), True),
+    "IPv6, all groups": (val(switch_after=["http://[fd00:0:0:0:0:0:0:5]:26657"]), False),
+    "IPv6 ending with ::": (val(switch_after=["http://[fd00:1::]:26657"]), False),
+    "0 is not a host": (val(switch_after=["http://0:26657"]), True),
+    "127.1 is not a host": (val(switch_after=["http://127.1:26657"]), True),
+    "2130706433 is not a host": (val(switch_after=["http://2130706433:26657"]), True),
+    "0x7f000001 is not a host": (val(switch_after=["http://0x7f000001:26657"]), True),
+    "10.0.0.300 is not an address": (val(switch_after=["http://10.0.0.300:26657"]), True),
+    "a name that starts with digits": (val(switch_after=["http://1sentry.internal:26657"]), False),
+    "its own service": (val(switch_after=["http://validator:26657"]), True),
+    "its own service, second entry": (val(switch_after=[S1, "http://validator"]), True),
+    "a host that starts like its own service": (val(switch_after=["http://validator-sentry:26657"]), False),
+    "wait 10m": (val(switch_after=[S1], switch_wait="10m"), False),
+    "wait 0": (val(switch_after=[S1], switch_wait=0), False),
+    "wait '0'": (val(switch_after=[S1], switch_wait="0"), False),
+    "wait 90s": (val(switch_after=[S1], switch_wait="90s"), False),
+    "wait with no unit": (val(switch_after=[S1], switch_wait=10), True),
+    "wait negative": (val(switch_after=[S1], switch_wait="-1m"), True),
+    "wait in days": (val(switch_after=[S1], switch_wait="1d"), True),
+    "wait out of Go's range": (val(switch_after=[S1], switch_wait="99999999h"), True),
+    "wait false": (val(switch_after=[S1], switch_wait=False), True),
+    "wait without switch_after": (val(switch_wait="5m"), True),
+}
+
+
+def switch_tasks(name, node, refused):
+    v = {"gnosupervisor_nodes": [sentry(), node] if node["role"] == "validator" else [node],
+         "gnosupervisor_node_defaults": DEFAULTS["gnosupervisor_node_defaults"]}
+    return [
+        {"name": "switch: " + name, "vars": v, "block": [
+            SW_ASSERT, {"ansible.builtin.set_fact": {"_switch_refused": False}}],
+         "rescue": [{"ansible.builtin.set_fact": {
+             "_switch_refused": True, "_switch_msg": "{{ ansible_failed_result.msg | default('') }}"}}]},
+        {"name": "switch result: " + name, "ansible.builtin.assert": {
+            "that": ["_switch_refused == " + str(refused),
+                     # A refused URL may hold credentials: never quoted.
+                     "not _switch_refused or ('need' in _switch_msg and 'u:p' not in _switch_msg)"],
+            "quiet": True}},
+    ]
+
+
+# name: (nodes, nodes that wait, nodes that do not: name and sentries of the host)
+WAITS = {
+    "automatic validator and its sentry, no wait": ([sentry(), val()], [], [(D + " validator", [D + " sentry"])]),
+    "with switch_after": ([sentry(), val(switch_after=[S1])], [D + " validator"], []),
+    "prepare-only validator": ([sentry(), val(prepare_only=True)], [], []),
+    "prepare-only validator with switch_after": ([sentry(), val(prepare_only=True, switch_after=[S1])], [], []),
+    "validator alone on its host": ([val()], [], [(D + " validator", [])]),
+    "sentry rolled back": ([sentry(state="absent"), val()], [], [(D + " validator", [])]),
+    "validator rolled back": ([sentry(), val(state="absent", switch_after=[S1])], [], []),
+}
+
+
+def waits_tasks(name, nodes, wait, nowait):
+    return [
+        {"name": "waits: " + name, "vars": {
+            "gnosupervisor_nodes": nodes,
+            "gnosupervisor_node_defaults": DEFAULTS["gnosupervisor_node_defaults"]}, "block": [SW_FACTS]},
+        {"name": "waits result: " + name, "vars": {
+            "_want": wait, "_want_not": [{"node": n, "sentries": s} for n, s in nowait]},
+         "ansible.builtin.assert": {
+             "that": ["_gnosupervisor_switch_waits == _want", "_gnosupervisor_switch_no_wait == _want_not"],
+             "quiet": True}},
+    ]
+
+
+# name: (release label of the image, a node waits, built on the host, refused)
+IMAGES = {
+    "v0.4.1": ("v0.4.1", True, False, False),
+    "v0.4.0 (a hold waits for the end of the wait)": ("v0.4.0", True, False, True),
+    "0.10.0, no v": ("0.10.0", True, False, False),
+    "v0.3.0": ("v0.3.0", True, False, True),
+    "no label": ("", True, False, True),
+    "a pre-release": ("v0.4.1-rc.1", True, False, True),
+    "v0.3.0, no node waits": ("v0.3.0", False, False, False),
+    "local build": ("", True, True, True),
+    "local build, no node waits": ("", False, True, False),
+}
+
+
+def image_tasks(name, label, waits, build, refused):
+    return [
+        {"name": "image: " + name, "vars": {
+            "_gnosupervisor_image_version": label, "_gnosupervisor_image_ref": "x",
+            "_gnosupervisor_build": build, "_gnosupervisor_any_present": True,
+            "_gnosupervisor_switch_waits": [D + " validator"] if waits else []}, "block": [
+                SW_IMAGE, {"ansible.builtin.set_fact": {"_image_refused": False}}],
+         "rescue": [{"ansible.builtin.set_fact": {"_image_refused": True}}]},
+        {"name": "image result: " + name, "ansible.builtin.assert": {
+            "that": ["_image_refused == " + str(refused)], "quiet": True}},
+    ]
+
+
+# The awk program of the readiness check, on a supervisor's log: name: (log
+# lines, its first five output lines but the time). The first number counts
+# what ends the wait, the last one the starts of gnoland (the hold
+# containment reads that one: a wait or a hold is never a start).
+AWK_CMD = find(doc, "Wait for the supervisor to start gnoland")["ansible.builtin.shell"]["cmd"]
+AWK = AWK_CMD[AWK_CMD.index("NR == 1"):AWK_CMD.index("}' > \"$OUT\"") + 1]
+BOX = '{"msg":"release check sandbox ready","same_user":false,"landlock":true}'
+READY = {
+    "started": ([BOX, '{"msg":"starting gnoland","version":"v1"}'], ["1", "1", "0", "1"]),
+    "waits for its sentries": ([BOX, '{"msg":"alert","alert":"switch-waiting-sentries"}'], ["1", "1", "0", "0"]),
+    "held": ([BOX, '{"msg":"alert","alert":"operator-hold"}'], ["1", "1", "0", "0"]),
+    "neither yet": ([BOX, '{"msg":"alert","alert":"halt-ready"}'], ["0", "1", "0", "0"]),
+    "the release check fails": (['{"msg":"the release check cannot run"}'], ["0", "0", "1", "0"]),
+}
+
+
+def ready_case(name, lines, want):
+    r = subprocess.run(["awk", "-v", "started=T0", AWK], capture_output=True, text=True,
+                       input="".join("T1 " + ln + "\n" for ln in lines))
+    out = r.stdout.split()
+    if out[:3] + out[4:] == want and r.returncode == 0:
+        return True
+    print("readiness case %r: %r, err %r" % (name, out, r.stderr))
+    return False
+
+
+ready_ok = all([ready_case(n, *c) for n, c in READY.items()])
+
+# The rendered override. name: (node, --switch-* arguments expected)
+RENDER = {
+    "not set": (val(), []),
+    "one sentry": (val(switch_after=[S1]), ["--switch-after=" + S1]),
+    "two sentries and a wait": (val(switch_after=[S1, "http://10.0.0.5:26657"], switch_wait="30m"),
+                                ["--switch-after=" + S1 + ",http://10.0.0.5:26657", "--switch-wait=30m"]),
+    "wait 0": (val(switch_after=[S1], switch_wait=0), ["--switch-after=" + S1, "--switch-wait=0"]),
+    "prepare-only": (val(prepare_only=True, switch_after=[S1], switch_wait="30m"), []),
+    "null": (val(switch_after=None, switch_wait=None), []),
+    # An inventory whose gnosupervisor_node_defaults predates the keys.
+    "old defaults, switch_after only": (val(switch_after=[S1]), ["--switch-after=" + S1]),
+}
+
+
+def render_task(name, node, want):
+    n = dict(DEFAULTS["gnosupervisor_node_defaults"], **node)
+    if name.startswith("old defaults"):
+        del n["switch_wait"]
+    n.update(data_dir=D + "/validator/gnoland-data", node_name="h-validator", cache_dir="/c",
+             version_check_user="61000:61000")
+    return {"name": "render: " + name, "vars": {
+        "_gnosupervisor_n": n, "_gnosupervisor_image_ref": "x", "_gnosupervisor_build": False,
+        "_gnosupervisor_webhook_on": False, "gnosupervisor_override_marker": "m",
+        "gnosupervisor_gnoland_args": ["--log-level=info"], "gnosupervisor_ledger_sha256": "0",
+        "gnosupervisor_pids_limit": 512, "_want": want,
+        "_cmd": "{{ (lookup('ansible.builtin.template', '" + os.path.abspath(OVERRIDE)
+                + "') | from_yaml).services.validator.command }}"},
+        "ansible.builtin.assert": {"that": [
+            "_cmd | select('match', '^--switch-') | list == _want",
+            # The supervisor's flags, never gnoland's (after --).
+            "_cmd[(_cmd.index('--')):] == ['--', '--log-level=info']"], "quiet": True}}
+
+
+# One playbook per group of cases, run at the same time: no case depends on
+# another group's.
+GROUPS = {
+    "mounts": [mount_task(n, *c) for n, c in MOUNTS.items()] + [widen_task(n, *c) for n, c in WIDEN.items()],
+    "signers": [signer_task(n, *c) for n, c in SIGNERS.items()] + [auto_task(n, *c) for n, c in AUTO.items()],
+    "key files": [t for i, (n, c) in enumerate(KEYFILES.items()) for t in keyfile_task(i, n, *c)],
+    "switch_after": [t for n, c in SWITCH.items() for t in switch_tasks(n, *c)],
+    # Apart from the images: the facts it sets would win over their vars.
+    "waits": [t for n, c in WAITS.items() for t in waits_tasks(n, *c)],
+    "images, override": [t for n, c in IMAGES.items() for t in image_tasks(n, *c)]
+                        + [render_task(n, *c) for n, c in RENDER.items()],
+}
 
 with tempfile.TemporaryDirectory() as tmp:
-    path = os.path.join(tmp, "guards.yml")
-    with open(path, "w") as f:
-        yaml.safe_dump(play, f, sort_keys=False, width=1000)
-    r = subprocess.run(["ansible-playbook", "-i", "localhost,", "-c", "local", path])
+    runs = []
+    for i, (group, tasks) in enumerate(GROUPS.items()):
+        path = os.path.join(tmp, "guards-%d.yml" % i)
+        with open(path, "w") as f:
+            yaml.safe_dump([{"name": "gnosupervisor validator guards: " + group, "hosts": "localhost",
+                             "gather_facts": False, "tasks": tasks}], f, sort_keys=False, width=1000)
+        log = open(os.path.join(tmp, "guards-%d.log" % i), "w+")
+        runs.append((group, log, subprocess.Popen(["ansible-playbook", "-i", "localhost,", "-c", "local", path],
+                                                  stdout=log, stderr=subprocess.STDOUT)))
+    failed = []
+    for group, log, proc in runs:
+        if proc.wait() != 0:
+            failed.append(group)
+        log.seek(0)
+        sys.stdout.write(log.read())
+        log.close()
 shutil.rmtree(KEYDIR)
-ok = r.returncode == 0 and toml_ok
+if failed:
+    print("failed: " + ", ".join(failed))
+ok = not failed and toml_ok and ready_ok
 print("%d mount cases, %d widening cases, %d signer cases, %d automatic switch cases, %d key file cases, "
-      "%d signer script cases: %s" % (len(MOUNTS), len(WIDEN), len(SIGNERS), len(AUTO), len(KEYFILES),
-                                      len(TOML_CASES), "ok" if ok else "FAILED"))
+      "%d signer script cases, %d switch_after cases, %d wait cases, %d image cases, %d readiness cases, %d override cases: %s"
+      % (len(MOUNTS), len(WIDEN), len(SIGNERS), len(AUTO), len(KEYFILES), len(TOML_CASES), len(SWITCH),
+         len(WAITS), len(IMAGES), len(READY), len(RENDER), "ok" if ok else "FAILED"))
 sys.exit(0 if ok else 1)

@@ -159,6 +159,103 @@
       either gnosupervisor_image as name@sha256:<digest> or
       gnosupervisor_version as a full 40-character commit.
 
+# --- A validator that waits for its sentries at a halt -----------------------------
+# --switch-after and --switch-wait (gno-node-supervisor README, "A validator
+# after its sentries"). Checked here for every node, before any change on the
+# host: a value the supervisor refuses would show only once the container is
+# recreated. Stricter than the supervisor on one point: a URL that names the
+# validator itself (loopback in its own container, or its service name) would
+# hold it at the halt until switch_wait is over. On a shared dir the sentry's
+# RPC published on the host's 127.0.0.1 is not reachable from the validator's
+# container: http://sentry:26657 (the compose network) is. The message never
+# quotes a URL (a refused one may hold credentials).
+- name: Assert the switch_after and switch_wait of each node
+  vars:
+    _bad: >-
+      {%- set out = [] -%}
+      {%- for nd in gnosupervisor_nodes -%}
+      {%- set m = gnosupervisor_node_defaults | default({}, true) | combine(nd) -%}
+      {%- set who = (m.dir | default('?') | string) ~ ' ' ~ (m.service | default('?') | string) -%}
+      {%- set urls = [] if m.switch_after | default(none) is none else m.switch_after -%}
+      {%- set wait = '' if m.switch_wait | default(none) is none else m.switch_wait | string -%}
+      {%- if urls is string or urls is mapping or urls is not sequence -%}
+      {%- set _ = out.append(who ~ ': switch_after needs to be a list') -%}
+      {%- else -%}
+      {%- if m.role | default('') != 'validator' and (urls | length > 0 or wait | length > 0) -%}
+      {%- set _ = out.append(who ~ ': switch_after and switch_wait need role validator') -%}
+      {%- endif -%}
+      {%- if urls | length > 16 -%}
+      {%- set _ = out.append(who ~ ': switch_after needs 16 URLs at most') -%}
+      {%- endif -%}
+      {%- for u in urls -%}
+      {%- set entry = who ~ ': switch_after entry ' ~ loop.index -%}
+      {%- if u is not string
+            or u is not match('^https?://([A-Za-z0-9_.-]+|\[[0-9A-Fa-f:]+\])(:[0-9]{1,5})?(/[A-Za-z0-9._~-]*)*\Z') -%}
+      {%- set _ = out.append(entry ~ ' needs to be an http:// or https:// URL (host, port and path only)') -%}
+      {%- else -%}
+      {%- set host = u | regex_replace('^https?://(\[[^\]]*\]|[^:/]*).*$', '\\1') | lower | regex_replace('[.]+$', '') -%}
+      {%- set port = u | regex_replace('^https?://(\[[^\]]*\]|[^:/]*)(:([0-9]+))?.*$', '\\3') -%}
+      {%- if port | length > 0 and not (1 <= port | int <= 65535) -%}
+      {%- set _ = out.append(entry ~ ' needs a port from 1 to 65535') -%}
+      {%- endif -%}
+      {%- set ip6 = host | regex_replace('[][]', '') -%}
+      {%- if (host.startswith('[')
+              and (ip6 is not match('^[0-9a-f]{0,4}(:[0-9a-f]{0,4}){2,7}\Z') or ip6 is search(':::') or ip6 is match('^:[^:]')
+                   or ip6 is search('[^:]:\Z') or ip6.split('::') | length > 2
+                   or ('::' not in ip6 and ip6.split(':') | length != 8)
+                   or ip6 is match('^[0:]*:ffff:')))
+            or (host is match('^(0x[0-9a-f]*|[0-9.]*)\Z')
+                and host is not match('^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])([.]|\Z)){4}\Z')) -%}
+      {%- set _ = out.append(entry ~ ' needs a host name, an IPv4 address (four decimal numbers) or an IPv6 address in brackets') -%}
+      {%- elif host == m.service | default('') | string | lower
+            or host is match('^(127[.].*|0[.]0[.]0[.]0|(.*[.])?localhost|\[[0:]*[01]?\])\Z') -%}
+      {%- set _ = out.append(entry ~ ' names the validator itself (seen from its container): it needs the address of a sentry,'
+                             ~ ' http://<service>:26657 for one of the same dir') -%}
+      {%- endif -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {%- if wait | length > 0 and wait is not match('^(0|[1-9][0-9]{0,5}(s|m|h))\Z') -%}
+      {%- set _ = out.append(who ~ ': switch_wait needs a duration such as 90s, 10m or 1h, or 0 (no limit)') -%}
+      {%- endif -%}
+      {%- if wait | length > 0 and urls | length == 0 -%}
+      {%- set _ = out.append(who ~ ': switch_wait needs switch_after') -%}
+      {%- endif -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {{ out }}
+  ansible.builtin.assert:
+    that:
+      - _bad | length == 0
+    fail_msg: "{{ _bad | join('; ') }}. See roles/gnosupervisor/README.md, \"A validator after its sentries\"."
+    quiet: true
+
+# A validator in prepare-only does not wait: the operator's switch is the
+# go-ahead (the override then leaves the flags out).
+- name: Find the validators that wait for their sentries at a halt, and those that do not
+  vars:
+    _nodes: >-
+      {%- set out = [] -%}
+      {%- for nd in gnosupervisor_nodes -%}
+      {%- set m = gnosupervisor_node_defaults | default({}, true) | combine(nd) -%}
+      {%- if m.state == 'present' -%}
+      {%- set _ = out.append({'node': (m.dir | default('') | regex_replace('/+$', '')) ~ ' ' ~ m.service | default(''),
+                              'role': m.role | default(''),
+                              'auto': not (m.prepare_only | bool),
+                              'waits': m.switch_after | default([], true) | length > 0}) -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {{ out }}
+    _auto: "{{ _nodes | selectattr('role', 'equalto', 'validator') | selectattr('auto') | list }}"
+    _sentries: "{{ _nodes | selectattr('role', 'equalto', 'sentry') | map(attribute='node') | list }}"
+  ansible.builtin.set_fact:
+    _gnosupervisor_switch_waits: "{{ _auto | selectattr('waits') | map(attribute='node') | list }}"
+    _gnosupervisor_switch_no_wait: >-
+      {%- set out = [] -%}
+      {%- for n in _auto if not n.waits -%}
+      {%- set _ = out.append({'node': n.node, 'sentries': _sentries}) -%}
+      {%- endfor -%}
+      {{ out }}
+
 # The same, resolved on the host (a link makes two spellings one dir), also
 # in check mode. -m: a path may not exist yet. Data dirs, then release
 # caches, then the signer socket dirs that are set, then the deploy dirs.
@@ -465,6 +562,27 @@
     - _gnosupervisor_any_present | bool
     - not ansible_check_mode
 
+# --switch-after came with v0.4.0, but v0.4.0 looks at an operator's hold set
+# during the wait only once the wait is over: v0.4.1 or later. A local build
+# carries no release label, so nothing shows which release it is: refused too.
+- name: Refuse switch_after without a published image of v0.4.1 or later
+  vars:
+    _v: "{{ _gnosupervisor_image_version | regex_replace('^v', '') }}"
+  ansible.builtin.assert:
+    that:
+      - _v is match('^[0-9]+[.][0-9]+[.][0-9]+$') and _v is version('0.4.1', '>=')
+    fail_msg: >-
+      switch_after ({{ _gnosupervisor_switch_waits | join(', ') }}) needs
+      a published gno-node-supervisor image of v0.4.1 or later (v0.4.0 sees an
+      operator's hold only at the end of the wait, a local build does not say
+      its release); {{ _gnosupervisor_image_ref }} carries release label
+      '{{ _gnosupervisor_image_version }}'. Set gnosupervisor_image, or remove
+      switch_after.
+  when:
+    - _gnosupervisor_switch_waits | length > 0
+    - _gnosupervisor_any_present | bool
+    - not ansible_check_mode
+
 # --- Nodes ---------------------------------------------------------------------
 - name: Apply each node
   ansible.builtin.include_tasks: node.yml
@@ -519,6 +637,23 @@
   when:
     - item is not skipped
     - item.rc | default(0) != 0
+
+# A message, not a refusal: the wait is a matter of liveness (tmkms, not the
+# order of the switch, prevents a double signature), and the role cannot tell
+# which sentries, on this host or another, are the validator's.
+- name: Say which validators switch at a halt without waiting for a sentry
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: {{ item.node }} switches by itself at a voted halt
+      (prepare_only: false) and has no switch_after: it does not wait for its
+      sentries, and may start the new release with no peer on it.
+      {{ ('Supervised on this host too: ' ~ item.sentries | join(', ') ~ '.') if item.sentries | length > 0 else '' }}
+      Set switch_after to the RPC URLs of its sentries, as its container
+      reaches them (["http://<sentry service>:26657"] for a sentry of the same
+      dir; see roles/gnosupervisor/README.md, "A validator after its sentries").
+  loop: "{{ _gnosupervisor_switch_no_wait }}"
+  loop_control:
+    label: "{{ item.node }}"
 
 # --- Operator README ---------------------------------------------------------------
 # Written after every node is in line, from the inventory only. No handler and

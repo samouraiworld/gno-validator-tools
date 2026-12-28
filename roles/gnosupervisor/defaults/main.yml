@@ -120,6 +120,18 @@ gnosupervisor_gnoland_args:
 #                  the Ansible autoheal timer heals needs heal: true (that timer
 #                  would restore a node waiting at a halt for 2/3 to switch);
 #                  false on a validator needs tmkms as its signer
+#   switch_after   validator only: RPC URLs of its sentries (http or https; host,
+#                  port and path only; 16 at most), as the validator's container
+#                  reaches them. With prepare_only: false, at a voted halt the
+#                  validator starts the new release only once each of them runs
+#                  it. ["http://sentry:26657"] for the sentry of the same dir;
+#                  a private address for a sentry on another host. Never
+#                  127.0.0.1 (the validator itself, in its container), never a
+#                  token in the path. Needs a published gno-node-supervisor
+#                  image, v0.4.1 or later. See
+#                  README.md "A validator after its sentries".
+#   switch_wait    how long it waits before it switches all the same: 90s, 10m,
+#                  1h, 0 for no limit (empty: the supervisor's default, 10m)
 #   heal           true: the supervisor restarts the node when stuck; retires
 #                  this host's Ansible autoheal units if they heal this node
 #   snapshot_restore  sentry with heal only: when a restart does not unstick
@@ -176,6 +188,8 @@ gnosupervisor_node_defaults:
   state: present
   data_dir: ""
   prepare_only: true
+  switch_after: []
+  switch_wait: ""
   heal: false
   snapshot_restore: false
   snapshot_source: ""
