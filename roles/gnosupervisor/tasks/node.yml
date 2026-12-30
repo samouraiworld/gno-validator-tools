@@ -2064,6 +2064,10 @@
     # than 60 s after it: a warning then). Without that
     # line the node runs but every release is refused at the next halt
     # (halt-not-ready). An error line ends the wait at once.
+    # A validator recreated while it waits for its sentries at a halt
+    # (switch_after) starts gnoland only at the end of that wait: the wait
+    # alert counts as ready. Without it, a run that corrects switch_after
+    # during the wait would time out and put the wrong value back.
     - name: Wait for the supervisor to start gnoland
       ansible.builtin.shell:
         cmd: >-
@@ -2077,7 +2081,8 @@
           /"msg":"release check sandbox ready"/ && /"same_user":false/ && /"landlock":true/ { b++ }
           /"msg":"the release check cannot run/ { c++ }
           /"alert":"operator-hold"/ { h++ }
-          END { print a + h; print b + 0; print c + 0; print (first == "" ? started : first); print a + 0 }' > "$OUT" &&
+          /"alert":"switch-waiting-sentries"/ { w++ }
+          END { print a + h + w; print b + 0; print c + 0; print (first == "" ? started : first); print a + 0 }' > "$OUT" &&
           head -n 3 "$OUT" &&
           echo $(( $(date +%s) - $(date -d "$started" +%s) )) &&
           echo $(( $(date -d "$(sed -n 4p "$OUT")" +%s) - $(date -d "$started" +%s) )) &&
@@ -2221,6 +2226,20 @@
           Check docker compose logs {{ _gnosupervisor_n.service }} (host
           prerequisites: Landlock, Docker seccomp; CAP_SETUID/CAP_SETGID).
       when: _gnosupervisor_ready is not skipped
+
+    # After the refusals above: a run that fails there must not blame the wait.
+    - name: Say that the validator waits for its sentries at a halt
+      ansible.builtin.debug:
+        msg: >-
+          WARNING: {{ _gnosupervisor_n.dir }} {{ _gnosupervisor_n.service }}: gnoland is NOT
+          running. The supervisor logged no start of gnoland since the recreate:
+          it waits at a voted halt for the nodes of switch_after (alert
+          switch-waiting-sentries), or it is under the operator's hold. See
+          docker compose logs {{ _gnosupervisor_n.service }}.
+      when:
+        - _gnosupervisor_ready is not skipped
+        - _gnosupervisor_up is changed
+        - _gnosupervisor_ready.stdout_lines[6] | int == 0
 
     - name: Say that the release check could not be confirmed (log rotated)
       ansible.builtin.debug:

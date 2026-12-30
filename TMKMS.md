@@ -517,7 +517,9 @@ Procedure (rehearsed on the devnet: `make gnokms-import`, `make switch-to-gnokms
    has the flag: `docker inspect <validator container> --format '{{.Args}}'`
    shows `--prepare-only`. With `gnosupervisor_recreate: false` the run only
    stages the files and does not recreate the container; run
-   `docker compose up -d` in the node's dir yourself. Go on to step 1 only
+   `docker compose up -d --no-deps validator` in the node's dir yourself
+   (without `--no-deps validator`, compose would also touch the dir's other
+   services: the sentry, tmkms). Go on to step 1 only
    once `--prepare-only` is there.
 1. Import the key: build `tools/gnokms-import-key` against the gno version the
    node runs, then
@@ -542,8 +544,17 @@ Procedure (rehearsed on the devnet: `make gnokms-import`, `make switch-to-gnokms
    `consensus.priv_validator.tmkms_listener.*`, set
    `consensus.priv_validator.remote_signer.server_address`, and on TCP
    `consensus.priv_validator.remote_signer.tcp_authorized_keys` to the
-   `GNOKMS_AUTHORIZED_KEYS` value), or roll the role back (`state: absent`)
-   first. Start gnokms
+   `GNOKMS_AUTHORIZED_KEYS` value). With `compose/validator-alone` you can
+   roll the role back (`state: absent`) first instead: its entrypoint then
+   reads `.env`. Not with `compose/validator-sentry-tmkms`: its
+   `docker-compose.yml` sets `TMKMS_LISTEN_ADDR` itself and passes no
+   `GNOKMS_*`, so `.env` never turns gnokms on there. The plain entrypoint
+   sets tmkms mode again or, with `TMKMS_CHAIN_ID` empty, fails to set it and
+   still starts gnoland, which then signs with the local key file if there is
+   one. There, edit `config.toml` under gnosupervisor; never start the plain
+   setup before you have replaced the validator's `TMKMS_*` lines in
+   `docker-compose.yml` with the `GNOKMS_*` ones of
+   `compose/validator-alone/docker-compose.yml`. Start gnokms
    (`gnokms gnokey <key> -home <keybase> -listener <addr> -insecure-password-stdin < <password file>`),
    then the validator.
 6. Check: the start log shows the remote signer, our address precommits in each
@@ -557,7 +568,10 @@ from the node's `priv_validator_state.json` as
 `{"height": "<node height>", "round": "<node round>", "step": 2, "block_id": {"hash": "<64 x F>", "parts": {"total": 1, "hash": "<64 x F>"}}}`,
 restore the `TMKMS_*` values (under gnosupervisor, in `config.toml`: empty
 `consensus.priv_validator.remote_signer.*` and set the `tmkms_listener` fields
-back, as in step 5), start tmkms then the validator. The placeholder
+back, as in step 5; if step 5 replaced the `TMKMS_*` lines of
+`docker-compose.yml`, put them back and remove the `GNOKMS_*` ones first, or
+the plain setup starts with no external signer), start tmkms then the
+validator. The placeholder
 `block_id` matches no real block, so tmkms refuses both a block vote and a nil
 vote at that height and round; with `"block_id": null` it would accept a nil
 precommit there. In both directions, never write a state that is behind the

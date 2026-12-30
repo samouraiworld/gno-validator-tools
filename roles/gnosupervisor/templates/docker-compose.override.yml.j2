@@ -55,6 +55,13 @@ services:
 {% if n.role == 'validator' %}
       - {{ ('--missed-blocks-alert=' ~ n.missed_blocks_alert) | to_json }}
       - {{ ('--downtime-alert-after=' ~ n.downtime_alert_after) | to_json }}
+{% if not n.prepare_only | bool and n.switch_after | default([], true) | length > 0 %}
+      # At a voted halt, wait until these nodes run the new release.
+      - {{ ('--switch-after=' ~ n.switch_after | join(',')) | to_json }}
+{% if n.switch_wait | default(none) is not none and n.switch_wait | string | length > 0 %}
+      - {{ ('--switch-wait=' ~ n.switch_wait) | to_json }}
+{% endif %}
+{% endif %}
 {% endif %}
 {% if n.metrics_bind | length > 0 %}
       - --metrics-addr=0.0.0.0:9464
