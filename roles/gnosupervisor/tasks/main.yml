@@ -200,9 +200,10 @@
       {%- endif -%}
       {%- set ip6 = host | regex_replace('[][]', '') -%}
       {%- if (host.startswith('[')
-              and (ip6 is not match('^[0-9a-f]{0,4}(:[0-9a-f]{0,4}){2,7}\Z') or ip6 is search(':::') or ip6 is match('^:[^:]')
+              and (ip6 is not match('^[0-9a-f]{0,4}(:[0-9a-f]{0,4}){2,8}\Z') or ip6 is search(':::') or ip6 is match('^:[^:]')
                    or ip6 is search('[^:]:\Z') or ip6.split('::') | length > 2
                    or ('::' not in ip6 and ip6.split(':') | length != 8)
+                   or ('::' in ip6 and ip6.split(':') | select | list | length > 7)
                    or ip6 is match('^[0:]*:ffff:')))
             or (host is match('^(0x[0-9a-f]*|[0-9.]*)\Z')
                 and host is not match('^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])([.]|\Z)){4}\Z')) -%}
@@ -359,6 +360,20 @@
       {{ gnosupervisor_nodes | rejectattr('state', 'defined') | list | length > 0
          or gnosupervisor_nodes | selectattr('state', 'defined')
               | selectattr('state', 'equalto', 'present') | list | length > 0 }}
+
+# The wait needs a published image of v0.4.1 or later. Refused here, before
+# any build and in check mode too: a local image can carry any release label.
+# The label of a published image is read further down, once it is pulled.
+- name: Refuse switch_after with an image built on the host
+  ansible.builtin.assert:
+    that:
+      - not (_gnosupervisor_build | bool)
+    fail_msg: >-
+      switch_after ({{ _gnosupervisor_switch_waits | join(', ') }}) needs a
+      published gno-node-supervisor image of v0.4.1 or later, and
+      gnosupervisor_image is empty: the image would be built on the host. Set
+      gnosupervisor_image to name@sha256:<digest>, or remove switch_after.
+  when: _gnosupervisor_switch_waits | length > 0
 
 # --- Host prerequisites of the release check sandbox -------------------------------
 # The supervisor runs each downloaded release once (its version) under
@@ -563,8 +578,8 @@
     - not ansible_check_mode
 
 # --switch-after came with v0.4.0, but v0.4.0 looks at an operator's hold set
-# during the wait only once the wait is over: v0.4.1 or later. A local build
-# carries no release label, so nothing shows which release it is: refused too.
+# during the wait only once the wait is over: v0.4.1 or later. An image built
+# on the host is refused above.
 - name: Refuse switch_after without a published image of v0.4.1 or later
   vars:
     _v: "{{ _gnosupervisor_image_version | regex_replace('^v', '') }}"
@@ -574,8 +589,8 @@
     fail_msg: >-
       switch_after ({{ _gnosupervisor_switch_waits | join(', ') }}) needs
       a published gno-node-supervisor image of v0.4.1 or later (v0.4.0 sees an
-      operator's hold only at the end of the wait, a local build does not say
-      its release); {{ _gnosupervisor_image_ref }} carries release label
+      operator's hold only at the end of the wait);
+      {{ _gnosupervisor_image_ref }} carries release label
       '{{ _gnosupervisor_image_version }}'. Set gnosupervisor_image, or remove
       switch_after.
   when:

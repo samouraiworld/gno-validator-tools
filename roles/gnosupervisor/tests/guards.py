@@ -425,6 +425,7 @@ MAIN_DOC = yaml.safe_load(open(MAIN))
 DEFAULTS = yaml.safe_load(open(os.path.join(HERE, "..", "defaults", "main.yml")))
 SW_ASSERT = find(MAIN_DOC, "Assert the switch_after and switch_wait of each node")
 SW_FACTS = find(MAIN_DOC, "Find the validators that wait for their sentries at a halt, and those that do not")
+SW_BUILD = find(MAIN_DOC, "Refuse switch_after with an image built on the host")
 SW_IMAGE = find(MAIN_DOC, "Refuse switch_after without a published image of v0.4.1 or later")
 S1 = "http://sentry:26657"
 
@@ -486,6 +487,14 @@ SWITCH = {
     "no address in brackets": (val(switch_after=["http://[abc]:26657"]), True),
     "IPv6, all groups": (val(switch_after=["http://[fd00:0:0:0:0:0:0:5]:26657"]), False),
     "IPv6 ending with ::": (val(switch_after=["http://[fd00:1::]:26657"]), False),
+    # One zero group compressed at either end: 7 groups are written.
+    "IPv6, last group compressed": (val(switch_after=["http://[fd00:1:2:3:4:5:6::]:26657"]), False),
+    "IPv6, first group compressed": (val(switch_after=["http://[::2:3:4:5:6:7:8]:26657"]), False),
+    "IPv6, 8 groups and :: at the end": (val(switch_after=["http://[fd00:1:2:3:4:5:6:7::]:26657"]), True),
+    "IPv6, 8 groups and :: at the start": (val(switch_after=["http://[::1:2:3:4:5:6:7:8]:26657"]), True),
+    "IPv6, 8 groups and :: inside": (val(switch_after=["http://[fd00:1:2:3::4:5:6:7]:26657"]), True),
+    "[::] written with 7 groups": (val(switch_after=["http://[0:0:0:0:0:0:0::]:26657"]), True),
+    "[::1] written with 7 groups": (val(switch_after=["http://[::0:0:0:0:0:0:1]:26657"]), True),
     "0 is not a host": (val(switch_after=["http://0:26657"]), True),
     "127.1 is not a host": (val(switch_after=["http://127.1:26657"]), True),
     "2130706433 is not a host": (val(switch_after=["http://2130706433:26657"]), True),
@@ -559,20 +568,60 @@ IMAGES = {
     "a pre-release": ("v0.4.1-rc.1", True, False, True),
     "v0.3.0, no node waits": ("v0.3.0", False, False, False),
     "local build": ("", True, True, True),
+    "local build with a v0.4.1 label": ("v0.4.1", True, True, True),
     "local build, no node waits": ("", False, True, False),
 }
 
 
-def image_tasks(name, label, waits, build, refused):
+def image_tasks(name, label, waits, build, refused, check=False):
+    if check:  # --check reads no label: only the local build is refused.
+        refused = waits and build
     return [
         {"name": "image: " + name, "vars": {
             "_gnosupervisor_image_version": label, "_gnosupervisor_image_ref": "x",
             "_gnosupervisor_build": build, "_gnosupervisor_any_present": True,
             "_gnosupervisor_switch_waits": [D + " validator"] if waits else []}, "block": [
-                SW_IMAGE, {"ansible.builtin.set_fact": {"_image_refused": False}}],
+                SW_BUILD, SW_IMAGE, {"ansible.builtin.set_fact": {"_image_refused": False}}],
          "rescue": [{"ansible.builtin.set_fact": {"_image_refused": True}}]},
         {"name": "image result: " + name, "ansible.builtin.assert": {
             "that": ["_image_refused == " + str(refused)], "quiet": True}},
+    ]
+
+
+# What the role says and refuses once the container is recreated, the two
+# tasks in the order of tasks/node.yml: name: (starts of gnoland, sandbox
+# ready lines, release check errors, refused, warning)
+SAY_WAIT = "Say that the validator waits for its sentries at a halt"
+NO_CHECK = "Refuse a supervisor whose release check cannot run"
+AFTER = {
+    "gnoland runs": (1, 1, 0, False, False),
+    "waits for its sentries": (0, 1, 0, False, True),
+    "the release check fails before the first start": (0, 0, 1, True, False),
+    "no release check line, no start": (0, 0, 0, True, False),
+}
+
+
+def in_order(tasks, names):
+    out = []
+    for t in tasks:
+        if t.get("name") in names:
+            out.append(t)
+        for key in ("block", "rescue", "always"):
+            out += in_order(t.get(key) or [], names)
+    return out
+
+
+def after_tasks(name, starts, box, errors, refused, warning):
+    lines = ["running 0 x", str(starts), str(box), str(errors), "40", "1", str(starts)]
+    pair = [dict(t, register="_said") if t["name"] == SAY_WAIT else t for t in in_order(doc, [SAY_WAIT, NO_CHECK])]
+    return [
+        {"name": "after: reset", "ansible.builtin.set_fact": {"_after_refused": False, "_said": {"skipped": True}}},
+        {"name": "after: " + name, "vars": {
+            "_gnosupervisor_n": {"dir": D, "service": "validator"}, "_gnosupervisor_up": {"changed": True},
+            "_gnosupervisor_ready": {"changed": False, "rc": 0, "stdout_lines": lines}}, "block": pair,
+         "rescue": [{"ansible.builtin.set_fact": {"_after_refused": True}}]},
+        {"name": "after result: " + name, "ansible.builtin.assert": {
+            "that": ["_after_refused == " + str(refused), "(_said is not skipped) == " + str(warning)], "quiet": True}},
     ]
 
 
@@ -648,6 +697,8 @@ GROUPS = {
     "waits": [t for n, c in WAITS.items() for t in waits_tasks(n, *c)],
     "images, override": [t for n, c in IMAGES.items() for t in image_tasks(n, *c)]
                         + [render_task(n, *c) for n, c in RENDER.items()],
+    "images, check mode": [t for n, c in IMAGES.items() for t in image_tasks(n, *c, check=True)],
+    "after the recreate": [t for n, c in AFTER.items() for t in after_tasks(n, *c)],
 }
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -658,7 +709,8 @@ with tempfile.TemporaryDirectory() as tmp:
             yaml.safe_dump([{"name": "gnosupervisor validator guards: " + group, "hosts": "localhost",
                              "gather_facts": False, "tasks": tasks}], f, sort_keys=False, width=1000)
         log = open(os.path.join(tmp, "guards-%d.log" % i), "w+")
-        runs.append((group, log, subprocess.Popen(["ansible-playbook", "-i", "localhost,", "-c", "local", path],
+        runs.append((group, log, subprocess.Popen(["ansible-playbook", "-i", "localhost,", "-c", "local", path]
+                                                  + (["--check"] if "check mode" in group else []),
                                                   stdout=log, stderr=subprocess.STDOUT)))
     failed = []
     for group, log, proc in runs:
@@ -672,7 +724,8 @@ if failed:
     print("failed: " + ", ".join(failed))
 ok = not failed and toml_ok and ready_ok
 print("%d mount cases, %d widening cases, %d signer cases, %d automatic switch cases, %d key file cases, "
-      "%d signer script cases, %d switch_after cases, %d wait cases, %d image cases, %d readiness cases, %d override cases: %s"
+      "%d signer script cases, %d switch_after cases, %d wait cases, %d image cases, %d readiness cases, "
+      "%d recreate cases, %d override cases: %s"
       % (len(MOUNTS), len(WIDEN), len(SIGNERS), len(AUTO), len(KEYFILES), len(TOML_CASES), len(SWITCH),
-         len(WAITS), len(IMAGES), len(READY), len(RENDER), "ok" if ok else "FAILED"))
+         len(WAITS), len(IMAGES), len(READY), len(AFTER), len(RENDER), "ok" if ok else "FAILED"))
 sys.exit(0 if ok else 1)

@@ -2141,19 +2141,6 @@
           Check docker compose logs {{ _gnosupervisor_n.service }}.
       when: _gnosupervisor_ready is not skipped
 
-    - name: Say that the validator waits for its sentries at a halt
-      ansible.builtin.debug:
-        msg: >-
-          WARNING: {{ _gnosupervisor_n.dir }} {{ _gnosupervisor_n.service }}: gnoland is NOT
-          running. The supervisor logged no start of gnoland since the recreate:
-          it waits at a voted halt for the nodes of switch_after (alert
-          switch-waiting-sentries), or it is under the operator's hold. See
-          docker compose logs {{ _gnosupervisor_n.service }}.
-      when:
-        - _gnosupervisor_ready is not skipped
-        - _gnosupervisor_up is changed
-        - _gnosupervisor_ready.stdout_lines[6] | int == 0
-
     # A held node must not start gnoland. Read the hold again: set before the
     # recreate, a supervisor that starts gnoland ignored it; set since, only
     # an image without a v0.3.0 or later label ignores it (a newer one stops
@@ -2239,6 +2226,20 @@
           Check docker compose logs {{ _gnosupervisor_n.service }} (host
           prerequisites: Landlock, Docker seccomp; CAP_SETUID/CAP_SETGID).
       when: _gnosupervisor_ready is not skipped
+
+    # After the refusals above: a run that fails there must not blame the wait.
+    - name: Say that the validator waits for its sentries at a halt
+      ansible.builtin.debug:
+        msg: >-
+          WARNING: {{ _gnosupervisor_n.dir }} {{ _gnosupervisor_n.service }}: gnoland is NOT
+          running. The supervisor logged no start of gnoland since the recreate:
+          it waits at a voted halt for the nodes of switch_after (alert
+          switch-waiting-sentries), or it is under the operator's hold. See
+          docker compose logs {{ _gnosupervisor_n.service }}.
+      when:
+        - _gnosupervisor_ready is not skipped
+        - _gnosupervisor_up is changed
+        - _gnosupervisor_ready.stdout_lines[6] | int == 0
 
     - name: Say that the release check could not be confirmed (log rotated)
       ansible.builtin.debug:

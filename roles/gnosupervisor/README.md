@@ -328,7 +328,7 @@ Keys of a `gnosupervisor_nodes` entry:
 | `allow_validator` | `false` | must be `true` for `role: validator` (see "Not supported yet") |
 | `signer_socket_dir` | `""` | validator only: the host dir under `dir` that `docker-compose.yml` mounts read-write for the external signer's unix socket (e.g. `<dir>/tmkms/run`, never `<dir>/tmkms`, which holds its keys); it must hold sockets only (no file, no subdir), and its real path must stay under `dir` and neither be, hold nor sit in any data dir or release cache of the host; that real path is allowed read-write besides the data dir and the cache |
 | `version_check_user` | `n:n`, n in 61000-61183 from dir and service | `uid:gid` of the release check, one per node; never 0, 65534 or 61184-65519, no host user, group or process |
-| `not_signing_confirmed` | `false` | a sentry or snapshotter whose container does not run: `true` once you know it holds no validator key |
+| `not_signing_confirmed` | `false` | a sentry or snapshotter whose container does not run, whose RPC does not answer or that is catching up: `true` once you know it holds no validator key |
 | `extra_args` | `[]` | more `gnosupervisor run` flags, each `--name=value`, only `--platform`, `--registry`, `--max-restarts`, `--poll-interval`, `--halt-confirm-after`, `--restore-after`, `--max-restores-per-day`, `--restore-confirm-after`, `--backups-keep`, `--min-free-after-restore`, `--continue-after-halt`, `--max-plausible-gap`, `--max-restore-regression`, `--snapshot-expand-ratio` (not `--stop-timeout`: `stop_grace_period` is 75 s) |
 | `plain_image_confirmed` | `false` | `state: absent` after a live switch, with a pending halt or an operator stop: `.env` `IMAGES=` is the release the node must run |
 
@@ -486,11 +486,13 @@ The role checks the values before any change on the host: `http://` or
 fragment), 16 at most, on a validator only; `switch_wait` as `90s`, `10m`,
 `1h` or `0`, and only with `switch_after`. Put no token in the path: it would
 show in the container's command line. `switch_after` needs a published
-supervisor image of v0.4.1 or later: v0.4.0 sees an operator's hold only at
-the end of the wait, and an image built on the host (`gnosupervisor_image:
-""`) does not say its release; both are refused before any node changes, by
-the real run only (`--check` does not look at the image's release). The role does not try the URLs: a name or an address that does
-not answer shows only at the halt, as `switch-waiting-sentries`. Try each one
+supervisor image of v0.4.1 or later on a validator with `prepare_only: false`.
+An image built on the host (`gnosupervisor_image: ""`) is refused whatever its
+label says, with `--check` too. A published image older than v0.4.1 (v0.4.0 sees an operator's hold only
+at the end of the wait) is refused before any node changes, by the real run
+only: `--check` does not read the image's release. The role does not try the
+URLs: a name or an address that does not answer shows only at the halt, as
+`switch-waiting-sentries`. Try each one
 from the validator's network first, with the plain gnoland image of `.env`:
 
 ```bash
@@ -501,9 +503,37 @@ docker run --rm --pull never --cap-drop ALL --security-opt no-new-privileges --r
 
 A run during the wait keeps the new files (it does not take the wait for a
 failed start) and ends with a warning, so a wrong URL can be corrected then.
-A sentry of the same host stopped at the halt (`prepare_only: true`) makes that
-run refuse before any change: switch it first, or set
-`not_signing_confirmed: true` on it if it holds no validator key.
+
+That run also checks the other nodes of the host, and at a halt a sentry can
+fail the check that it does not sign: a stopped one (`prepare_only: true`), and
+a running one that reports `catching_up: true`, which lasts until the chain
+moves if this validator is its only peer. Nodes are handled in the order of
+`gnosupervisor_nodes`, and the first refusal stops the run. With the sentry
+listed first, the validator keeps the wrong URL, for as long as the halt lasts
+with `switch_wait: 0`. So, before that run:
+
+1. Make sure that the sentry holds no validator key. Its `config.toml` must
+   name no external signer, and the address of its local key must not be in the
+   validator set (`/validators` of an RPC of the chain at its last block). The
+   key file is the one `consensus.priv_validator.local_signer` names in that
+   `config.toml` (`priv_validator_key.json` by default). It holds the private
+   key: print its address only, never the file:
+
+   ```bash
+   jq -r .address <data_dir>/secrets/<local_signer>
+   ```
+
+2. Only then set `not_signing_confirmed: true` on it, and remove it once the
+   sentry has caught up. Step 1 is the proof, not the role: it cannot read the
+   voting power of a stopped node, and that of a node catching up is the one at
+   its own height (above 0, it is refused all the same).
+
+Keep the sentry first in the list all the same. With the validator first its
+URL is corrected, but the run still fails at a stopped sentry, and at a running
+one if the chain has not moved yet. The validator then keeps its new
+configuration and switches by itself once its wait ends: a failed run is no
+reason to start a failover.
+
 To stop the switch itself during the wait, use the operator's hold
 (`gnosupervisor hold`, see the dir's `README.md`), not `prepare_only: true`:
 the recreated supervisor would exit at the halt, and the run would put the
